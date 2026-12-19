@@ -444,6 +444,13 @@ def dispatch(args: argparse.Namespace, *, runner: Runner, which: Callable[..., s
         node = executable("node", which=which, env=env)
         run_id = f"codex_{stamp}_{secrets.token_hex(2)}"
         contract = compat.parse_contract(prompt)
+        lint_mode = compat.effective_setting(str(repo), "contractLint", env)
+        if lint_mode != "off":
+            lint = compat.lint_contract(prompt)
+            if not lint["ok"] and lint_mode == "block":
+                raise CxError(compat.lint_summary(lint) + " (zcrew lint FILE shows each; contractLint \"warn\" only reports)")
+            for line in (lint["errors"] if not lint["ok"] else []) + lint["warnings"]:
+                print("cx: contract v2: " + line, file=sys.stderr)
         if contract["missing"]:
             print("cx: contract is missing: " + ", ".join(contract["missing"]), file=sys.stderr)
         snap = compat.git_snapshot(str(repo))
@@ -467,6 +474,7 @@ def dispatch(args: argparse.Namespace, *, runner: Runner, which: Callable[..., s
                       "jobId": None, "background": bool(args.background),
                       "endedAt": None, "jobStatus": None, "resume": False,
                       "startedAtNs": time.time_ns()},
+            "prompts": [compat.prompt_entry(1, run_id, prompt, now)],
         }
         record_path = compat.state_dir(env) / f"{run_id}.json"
         cmd = task_command(plugin, args.effort, prompt, node=node, write=args.write,
@@ -484,6 +492,12 @@ def dispatch(args: argparse.Namespace, *, runner: Runner, which: Callable[..., s
             raise CxError(f"record {args.run_id}: no Codex sessionId; inspect its report")
         if not same_repo(record.get("cwd"), repo):
             raise CxError(f"record {args.run_id}: cwd differs from repo {repo}")
+        if compat.effective_setting(str(repo), "contractLint", env) == "block":
+            budget = compat.lint_contract("REVIEW RESULT: FAIL",
+                                          corrections_so_far=max(0, int(record.get("rounds", 1)) - 1))
+            if not budget["ok"]:
+                raise CxError(compat.lint_summary(budget))
+        sent_fix = prompt
         plugin = discover_plugin(home)
         node = executable("node", which=which, env=env)
         fallback = not resume_candidate_matches(plugin, metadata["sessionId"],
@@ -512,6 +526,7 @@ def dispatch(args: argparse.Namespace, *, runner: Runner, which: Callable[..., s
         record["rounds"] = round_number
         record["runIds"].append(run_id)
         record["roundStartedAt"] = now
+        record.setdefault("prompts", []).append(compat.prompt_entry(round_number, run_id, sent_fix, now))
         metadata["effort"] = args.effort
         metadata["reportPaths"].append(str(report))
         metadata["jobId"] = None

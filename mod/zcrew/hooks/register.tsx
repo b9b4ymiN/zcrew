@@ -20,21 +20,29 @@
 //   gate + wake path, with its report file named in the wake message.
 // - drawing: a band above the prompt and a status-line entry while there is
 //   news; a sidebar pane opens by itself only in the fullscreen layout.
-// - status line: Claude usage (context fill, rate-limit windows, each with a
-//   mini meter) from session.measure, ahead of the run counts while there is news.
+// - status line (sci-fi HUD, the Claude Code Pulse widget concept): the 5-hour
+//   window first (percent, meter, T- countdown to reset, burn rate from the mod's
+//   own readings, a ⚠ "stop new work" warning when it will hit the limit before
+//   reset), then 7D and context, then the crew counts with their DoD.
+// - pane: the HUD (big 5H number, 48-segment ring, 7D, CTX) over the crew board;
+//   each run has [คำสั่ง], which opens the contract viewer pane: what was sent to
+//   the worker round by round (R1 contract, R2+ corrections) and each acceptance
+//   criterion's verdict from the last gate, read from `zcrew contract --json`.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { RunView } from '../types'
+import type { RunView, Viewer } from '../types'
 import {
   DEFAULT_CONTEXT_WINDOW, HANDS_FREE_LIMIT, SERVER, TERMINAL,
-  agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, chromeText, contextCrossed, contextPercent, contextText, detailOf, fitPath, fitText, gateSummary, handsFreeNote, iconOf,
-  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, recordIdOf, stageColor, stageOf,
-  statusText, titleOf, turnOver, usageText, wakeMessage, widthOf, words,
+  addSample, agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, clipRow, contextCrossed, contextPercent, contextText, contractRows, crewStatusText, detailOf, dodMarks, dodText, fitPath, fitText, fiveHourOf, gateSummary, handsFreeNote, hudRows, hudStatusText, iconOf,
+  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, recordIdOf, rule, stageColor, stageOf,
+  titleOf, turnOver, wakeMessage, widthOf, words,
 } from './model'
-import type { CapView, Lang, PaneGroupKey, UsageView } from './model'
+import type { CapView, Lang, PaneGroupKey, Seg, UsageSample, UsageView } from './model'
 
 const PANE = 'zcrew'
+const CONTRACT_PANE = 'zcrew-contract'
+const CONTRACT_TIMEOUT_MS = 10_000
 const TICK_MS = 15_000
 const WAKE_DEBOUNCE_MS = 20_000
 const GATE_TIMEOUT_MS = 600_000
@@ -48,6 +56,7 @@ const LABEL_W = 8
 const CX_EAGER_MS = 2 * 60_000
 
 const runs = atom({ plugin: 'zcrew', key: 'runs' } as const, {} as Record<string, RunView>)
+const viewer = atom({ plugin: 'zcrew', key: 'viewer' } as const, {} as Viewer)
 
 type Options = { language?: string; handsFree?: boolean; showUsage?: boolean; contextWindow?: number; python?: string; zcrewScript?: string }
 
@@ -69,6 +78,7 @@ const ctx = {
   gating: new Set<string>(),
   living: new Set<string>(),
   usage: undefined as UsageView | undefined,
+  samples: [] as UsageSample[], // the 5-hour window's readings, for the burn rate
   cap: undefined as CapView | undefined,
   capping: false,
   lastBackoff: undefined as boolean | undefined,
@@ -86,7 +96,37 @@ async function allRuns($: EngineInterface): Promise<RunView[]> {
 async function refreshChrome($: EngineInterface): Promise<void> {
   const list = await allRuns($)
   const now = await $.clock.now()
-  $.ui.status(chromeText(ctx.showUsage ? usageText(ctx.usage, now, ctx.lang) : undefined, statusText(list, now, ctx.boxMs, ctx.cap, ctx.lang)))
+  const crew = crewStatusText(list, now, ctx.boxMs, ctx.cap, ctx.lang)
+  $.ui.status(ctx.showUsage ? hudStatusText(ctx.usage, ctx.samples, now, crew, ctx.lang) : crew)
+}
+
+// Every usage reading also feeds the burn rate: the mod keeps its own 5-hour samples.
+async function noteUsage($: EngineInterface, usage: UsageView): Promise<void> {
+  ctx.usage = usage
+  const five = fiveHourOf(usage)
+  if (five) ctx.samples = addSample(ctx.samples, await $.clock.now(), five.percent)
+}
+
+// [คำสั่ง] on a run: read `zcrew contract <run> --json` and open the viewer pane on its latest round.
+async function openContract($: EngineInterface, run: RunView, round?: number): Promise<void> {
+  await update($, viewer, () => ({ runId: run.runId, round, loading: true }))
+  await $.ui.open({ id: CONTRACT_PANE, title: `contract · ${run.title}` })
+  try {
+    const res = await $.process.run(await zcrewArgv($, ['contract', run.runId, '--json']), {
+      cwd: run.cwd, timeoutMs: CONTRACT_TIMEOUT_MS,
+    })
+    if (res.exitCode !== 0 || !parseContractView(res.stdout)) {
+      await update($, viewer, v => ({ ...v, loading: false, error: (res.stderr || res.stdout || '').trim().slice(0, 200) }))
+      return
+    }
+    await update($, viewer, v => ({ ...v, loading: false, error: undefined, json: res.stdout }))
+  } catch {
+    await update($, viewer, v => ({ ...v, loading: false, error: 'zcrew contract did not answer' }))
+  }
+}
+
+async function showRound($: EngineInterface, round: number): Promise<void> {
+  await update($, viewer, v => ({ ...v, round }))
 }
 
 async function patch($: EngineInterface, runId: string, change: Partial<RunView>): Promise<void> {
@@ -436,7 +476,7 @@ export const register: Register = (on, options) => {
     $.clock.every(TICK_MS, () => void tick($))
     try {
       const usage = await $.session.usage()
-      ctx.usage = { context: usage.context, rateLimits: usage.rateLimits }
+      await noteUsage($, { context: usage.context, rateLimits: usage.rateLimits })
     } catch {
       // nothing measured yet: session.measure will bring it
     }
@@ -445,8 +485,8 @@ export const register: Register = (on, options) => {
   })
 
   on('session.measure', async ($, e, next) => {
-    ctx.usage = { context: e.context, rateLimits: e.rateLimits }
     try {
+      await noteUsage($, { context: e.context, rateLimits: e.rateLimits })
       await refreshChrome($)
     } finally {
       return next(e) // the measurement passes through even if painting fails
@@ -512,45 +552,74 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
     const list = await allRuns($)
     const now = await $.clock.now()
     const w = words(ctx.lang)
-    if (list.length === 0) return <Text dimColor>{w.none}</Text>
     const paneW = Math.max(24, e.props.bodyColumns || 40)
     const barW = Math.max(8, Math.min(20, paneW - 18))
     const padLabel = (label: string) => label + ' '.repeat(Math.max(1, LABEL_W - widthOf(label)))
+    const segRow = (segs: Seg[], key: string) => (
+      <Box key={key} flexDirection="row">
+        {segs.map((seg, j) => <Text key={`s${j}`} color={seg.color} bold={seg.bold} dimColor={seg.dim} wrap="truncate-end">{seg.text}</Text>)}
+      </Box>
+    )
     const titles: Record<PaneGroupKey, string> = {
       active: w.paneWorking, attention: w.paneAttention, review: w.paneReview, done: w.paneDone,
     }
     const capList = ctx.cap ? capSegs(ctx.cap, ctx.lang).filter(seg => seg.text.length > 0) : []
-    const headPad = capList.length > 0 ? Math.max(1, paneW - widthOf('ZCREW') - widthOf(capList.map(seg => seg.text).join(''))) : 0
+    const head = 'ZCREW // HUD'
+    const headPad = capList.length > 0 ? Math.max(1, paneW - widthOf(head) - widthOf(`${w.workers} `) - widthOf(capList.map(seg => seg.text).join(''))) : 0
     const workMs = list.reduce((sum, r) => sum + ((r.endedAt ?? now) - (r.runningSince ?? r.startedAt)), 0)
+    // [คำสั่ง] / [orders]: the contract viewer for this run
+    const ordersButton = (run: RunView) => (
+      <Button key={`o${run.runId}`} plain label={` [${w.orders}]`} onPress={() => { void openContract($, run) }} />
+    )
+    const dodRow = (run: RunView) => run.gate?.dod ? (
+      <Box key={`d${run.runId}`} flexDirection="row">
+        <Text color="subtle">{'  '}{padLabel('DoD')}</Text>
+        {dodMarks(run.gate.dod).map((seg, i) => <Text key={`m${i}`} color={seg.color}>{seg.text}</Text>)}
+        <Text dimColor wrap="truncate-end"> {dodText(run.gate.dod)}{run.gate.verdict === 'INCONCLUSIVE' ? ' · INCONCLUSIVE' : ''}</Text>
+      </Box>
+    ) : null
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" marginBottom={1}>
-          <Text bold>ZCREW</Text>
+          <Text bold color="claude">{head}</Text>
           {capList.length > 0 ? (
             <>
               <Text>{' '.repeat(headPad)}</Text>
+              <Text color="subtle">{w.workers} </Text>
               {capList.map((seg, i) => <Text key={`c${i}`} color={seg.color} bold>{seg.text}</Text>)}
             </>
           ) : null}
         </Box>
+        {ctx.showUsage ? (
+          <Box flexDirection="column" marginBottom={1}>
+            <Text color="subtle">{rule(w.hudUsage, paneW)}</Text>
+            {hudRows(ctx.usage, ctx.samples, now, ctx.lang, paneW).map((segs, i) => segRow(segs, `h${i}`))}
+          </Box>
+        ) : null}
+        <Text color="subtle">{rule(w.hudCrew, paneW)}</Text>
+        {list.length === 0 ? <Text dimColor>{w.none}</Text> : null}
         {paneSections(list, now, ctx.boxMs).map((group, gi) => (
           <Box key={group.key} flexDirection="column" marginTop={gi > 0 ? 1 : 0}>
-            <Text color="subtle">━ {titles[group.key]} {'━'.repeat(Math.max(1, paneW - widthOf(titles[group.key]) - 3))}</Text>
+            <Text color="subtle">· {titles[group.key]}</Text>
             {group.runs.map(run => {
               const stage = stageOf(run, now, ctx.boxMs)
-              const title = `${run.worker === 'codex' ? 'Codex · ' : ''}${run.title}${run.round ? ` · ${w.round} ${run.round}` : ''}`
-              if (group.key !== 'active') { // one line: icon + title left, state right
+              const title = `${run.worker === 'codex' ? 'Codex · ' : ''}${run.title}${run.round ? ` · R${run.round + 1}` : ''}`
+              if (group.key !== 'active') { // one line: icon + title left, state right, then DoD and [orders]
                 const state = detailOf(run, now, ctx.boxMs, ctx.lang)
                 const left = fitText(`${iconOf(run, now, ctx.boxMs)} ${title}`, Math.max(8, paneW - widthOf(state) - 2))
                 return (
-                  <Box key={run.runId} flexDirection="row">
-                    <Text bold color={stageColor(stage)} wrap="truncate-end">{left}</Text>
-                    <Text>{' '.repeat(Math.max(1, paneW - widthOf(left) - widthOf(state)))}</Text>
-                    <Text dimColor wrap="truncate-end">{state}</Text>
+                  <Box key={run.runId} flexDirection="column">
+                    <Box flexDirection="row">
+                      <Text bold color={stageColor(stage)} wrap="truncate-end">{left}</Text>
+                      <Text>{' '.repeat(Math.max(1, paneW - widthOf(left) - widthOf(state)))}</Text>
+                      <Text dimColor wrap="truncate-end">{state}</Text>
+                    </Box>
+                    {dodRow(run)}
+                    <Box flexDirection="row">{ordersButton(run)}</Box>
                   </Box>
                 )
               }
@@ -564,7 +633,7 @@ export const register: Register = (on, options) => {
                 <Box key={run.runId} flexDirection="column" marginBottom={1}>
                   <Text bold wrap="truncate-end" color={stageColor(stage)}>{iconOf(run, now, ctx.boxMs)} {title}</Text>
                   {stage === 'running' || stage === 'near' ? (
-                    <Text color={levelOf(fill * 100)}>{'  '}{bar(fill, barW)} {Math.round(fill * 100)}% · {minutes(now - since)}/{minutes(boxMs)} {ctx.lang === 'th' ? w.min : 'min'}</Text>
+                    <Text color={levelOf(fill * 100)}>{'  '}{bar(fill, barW)} {Math.round(fill * 100)}% · ⏱ {minutes(now - since)}/{minutes(boxMs)} {ctx.lang === 'th' ? w.min : 'min'}</Text>
                   ) : null}
                   {live?.context !== undefined ? (
                     <Text color={levelOf(contextPercent(live.context, ctx.contextWindow) ?? 0)} wrap="truncate-end">{'  '}{padLabel(`◧ ${w.paneContext}`)}{contextText(live.context, ctx.contextWindow, ctx.lang)}</Text>
@@ -590,12 +659,51 @@ export const register: Register = (on, options) => {
                     <Text dimColor wrap="truncate-end">{'  '}{padLabel(`◷ ${w.paneLast}`)}{agoText(now - live.lastAt, ctx.lang)}{liveTotals(live, ctx.lang)}</Text>
                   ) : null}
                   {!hasLiveRow ? <Text dimColor wrap="wrap">{'  '}{detailOf(run, now, ctx.boxMs, ctx.lang)}</Text> : null}
+                  {dodRow(run)}
+                  <Box flexDirection="row">{ordersButton(run)}</Box>
                 </Box>
               )
             })}
           </Box>
         ))}
-        <Text dimColor>{list.length} {w.tasks} · {w.workers} {minutes(workMs)} {ctx.lang === 'th' ? w.min : 'min'}</Text>
+        {list.length > 0 ? <Text dimColor>{list.length} {w.tasks} · {w.workers} {minutes(workMs)} {ctx.lang === 'th' ? w.min : 'min'}</Text> : null}
+      </Box>
+    )
+  })
+
+  // The contract viewer: what the commander sent this run's worker, round by round, like the Plan pane.
+  // Buttons switch rounds (R1 = the contract, R2+ = the corrections); whether a plugin pane can take
+  // the arrow keys is not known yet, so the rounds are buttons.
+  on('ui.render', { component: 'Pane', requestId: CONTRACT_PANE }, async ($, e) => {
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const w = words(ctx.lang)
+    const state = await read($, viewer)
+    const paneW = Math.max(24, e.props.bodyColumns || 40)
+    if (state.loading) return <Text dimColor>{w.loading}</Text>
+    const view = state.json ? parseContractView(state.json) : undefined
+    if (!view) return <Text color="error" wrap="wrap">{w.noContract}{state.error ? `: ${state.error}` : ''}</Text>
+    const pick = pickRound(view, state.round)
+    const at = pick ? view.rounds.indexOf(pick) : -1
+    const run = state.runId ? (await read($, runs))[state.runId] : undefined
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row">
+          <Text bold color="claude">CONTRACT // {fitText(view.run, Math.max(8, paneW - 40))}</Text>
+          {view.rounds.map(r => (
+            <Button key={`r${r.round}`} plain label={pick && r.round === pick.round ? ` [R${r.round}]*` : ` [R${r.round}]`} onPress={() => { void showRound($, r.round) }} />
+          ))}
+        </Box>
+        {contractRows(view, pick?.round, paneW, ctx.lang).map((segs, i) => (
+          <Box key={`c${i}`} flexDirection="row">
+            {clipRow(segs, paneW).map((seg, j) => <Text key={`s${j}`} color={seg.color} bold={seg.bold} dimColor={seg.dim} wrap="truncate-end">{seg.text}</Text>)}
+          </Box>
+        ))}
+        <Box flexDirection="row" marginTop={1}>
+          {at > 0 ? <Button plain label={`[${w.prev}] `} onPress={() => { void showRound($, view.rounds[at - 1].round) }} /> : null}
+          {at >= 0 && at < view.rounds.length - 1 ? <Button plain label={`[${w.next}] `} onPress={() => { void showRound($, view.rounds[at + 1].round) }} /> : null}
+          {run ? <Button plain label={`[↻] `} onPress={() => { void openContract($, run, state.round) }} /> : null}
+          <Button plain label={`[${w.close}]`} onPress={() => { void $.ui.close({ id: CONTRACT_PANE }) }} />
+        </Box>
       </Box>
     )
   })

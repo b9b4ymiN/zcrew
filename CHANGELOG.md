@@ -2,6 +2,26 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
+## Unreleased (0.17.0)
+
+Contract v2 (from the THPForge RULES.md standard: close work from what was promised, never from what was done), and the Claude Code mod (0.8.0) redrawn as a sci-fi HUD with a contract viewer.
+
+### Added
+
+- **Every round's prompt is kept.** The bridge stores the commander's text for each agent-start in the gate record (`prompts`: R1 the contract, R2+ the corrections; 64000 characters each). Before, only round 1's parsed contract was kept, so corrections could not be reviewed later. Codex runs (`zcrew cx run/fix`) keep them too.
+- **Contract v2 and `zcrew lint`.** A contract names its PROMISE (or `none - <reason>`) and TYPE, and every acceptance criterion its proof after `proof:` (`test NAME`, a `` `command` ``, `gate CHECK`, or a value to read back); the evidence must fit TYPE (a bug names a repro, a refactor pins its output, a feature names what must not change, perf gives before/after numbers, storage reads back). `zcrew lint FILE` checks it; the bridge runs the same check at `agent-start` and refuses the run while it fails (`contractLint`: `block`, the default; `warn` only reports; `off`). A third correction on one thread is refused: open a new thread with a full contract.
+- **Per-criterion gate verdicts.** `zcrew gate` gives each acceptance criterion PASS / FAIL / INCONCLUSIVE / JUDGMENT: proof commands run (once, sharing VERIFY's results), a named test must exist in the code and pass in VERIFY's output, `gate tests` takes that check's result. A proof that could not run is INCONCLUSIVE, never PASS; a FAIL makes MECHANICAL FAIL; `--accept` with an INCONCLUSIVE criterion needs `--override`. The report has `acceptance`, `dod` counts and `verdict` (PASS / ISSUES / INCONCLUSIVE); the last result is kept in the record.
+- **`zcrew contract RUN`**: what was sent to the worker round by round, with each criterion's verdict (`--json` for the mod).
+- **Mod 0.8.0: HUD status line** (5-hour window first with T- countdown, burn rate from its own readings, a ⚠ stop-new-work warning when the window will run out before reset, then 7D, CTX, the crew and its DoD), **HUD pane** (block digits, 48-segment ring, DoD per run) and **contract viewer** (`[คำสั่ง]` on a run: the contract, its criteria with verdicts, and each round's text, rounds switched by buttons).
+- `policy/COMMANDER.md` v4, `AGENTS.md` rules 9-10 and `examples/worker-contract.md` describe contract v2.
+
+### Changed
+
+- **Old (v1) contracts are refused at agent-start by default.** Set `"contractLint": "warn"` in `.claude/zcode-commander.json` or `~/.zcode-commander/config.json` to keep v1 contracts running while you move to v2.
+- The status line text changed shape (`◆ 42% ctx   ◆ 23% 5h` became `◢ 5H 23% ▰▰▱▱▱▱▱▱▱▱ │ … │ CTX 42%`).
+
+Not yet seen in a running Claude Code app: the HUD pane, the viewer pane and its buttons are checked by the mod's model tests only (`claude plugin test mod/zcrew` was not run on this change), and whether a plugin pane takes arrow keys is unknown, so the rounds are buttons.
+
 ## 0.16.0 — 2026-12-19
 
 The Claude Code mod (0.7.0) shows how full each worker's context is.
