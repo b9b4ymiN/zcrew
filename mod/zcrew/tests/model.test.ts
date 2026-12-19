@@ -1,7 +1,11 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { RunView } from '../types'
-import type { Seg } from '../hooks/model'
+import type { Seg, UsageSample, UsageView } from '../hooks/model'
+import {
+  BURN_WINDOW_MS, addSample, bigNumber, burnRate, clockOf, contractRows, countdown, crewStatusText, dodMarks, dodOf, dodText, hudRows, hudStatusText,
+  parseContractView, pickRound, ring, runwayOf, widthOf,
+} from '../hooks/model'
 import {
   BACKGROUND_GRACE_MS, OBSERVE_ERRORS_TO_FAIL, CONTEXT_WARN_PERCENT, STALL_MS, activityOf, agoText, bandLines, bandRows, bandVisible, boxFromConfig, boxOf, capText,
   chromeText, contextCrossed, contextPercent, contextText, detailOf, failureLabel, fitPath, fitText, gateSummary, iconOf, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, meter,
@@ -645,5 +649,169 @@ describe('context gauge', () => {
     expect(text([cool], 500_000)).not.toContain('ctx')
     expect(text([hot], 0)).not.toContain('ctx') // unknown window: no percent to flag
     expect(text([{ ...hot, status: 'completed' }, cool], 500_000)).not.toContain('ctx') // a finished run is no warning
+  })
+})
+
+describe('HUD', () => {
+  const MIN = 60_000
+  const usage = (percent: number, resetsInMs?: number, extra: Partial<UsageView> = {}): UsageView => ({
+    rateLimits: [{ kind: 'five_hour', percentUsed: percent, ...(resetsInMs !== undefined ? { resetsAt: new Date(NOW + resetsInMs).toISOString() } : {}) }],
+    ...extra,
+  })
+
+  test('big digits and the 48-segment ring', () => {
+    expect(bigNumber(29)).toEqual(['▀▀█ █▀█', '█▀▀ ▀▀█', '▀▀▀ ▀▀▀'])
+    expect(bigNumber(100)[0]).toBe('▀█  █▀█ █▀█')
+    expect(bigNumber(-3)).toEqual(bigNumber(0))
+    expect(ring(0)).toEqual(['▱'.repeat(24), '▱'.repeat(24)])
+    expect(ring(25)).toEqual(['▰'.repeat(12) + '▱'.repeat(12), '▱'.repeat(24)])
+    expect(ring(75)).toEqual(['▰'.repeat(24), '▰'.repeat(12) + '▱'.repeat(12)])
+    expect(ring(100)).toEqual(['▰'.repeat(24), '▰'.repeat(24)])
+  })
+
+  test('countdown rounds up and the clock is local', () => {
+    expect(countdown(161 * MIN)).toBe('T-02:41')
+    expect(countdown(30_000)).toBe('T-00:01')
+    expect(countdown(-5)).toBe('T-00:00')
+    expect(clockOf(new Date(2026, 0, 1, 14, 20).getTime())).toBe('14:20')
+  })
+
+  test('samples: a reset starts over, the window drops old readings', () => {
+    let s: UsageSample[] = []
+    s = addSample(s, NOW, 10)
+    s = addSample(s, NOW + MIN, 12)
+    expect(s.length).toBe(2)
+    expect(addSample(s, NOW + 2 * MIN, 2)).toEqual([{ at: NOW + 2 * MIN, percent: 2 }]) // the window reset
+    expect(addSample(s, NOW + MIN, 13)).toEqual([{ at: NOW, percent: 10 }, { at: NOW + MIN, percent: 13 }]) // same instant: replaced
+    expect(addSample(s, NOW + 2 * BURN_WINDOW_MS + 2 * MIN, 20).length).toBe(1) // older than two windows: dropped
+  })
+
+  test('burn rate needs a few minutes of readings and never goes negative', () => {
+    const s = [{ at: NOW, percent: 10 }, { at: NOW + 10 * MIN, percent: 12 }]
+    expect(burnRate(s, NOW + 10 * MIN)).toBeCloseTo(12)
+    expect(burnRate([{ at: NOW, percent: 10 }, { at: NOW + MIN, percent: 11 }], NOW + MIN)).toBeUndefined() // 1 min: too short
+    expect(burnRate([{ at: NOW, percent: 10 }], NOW)).toBeUndefined()
+    expect(burnRate([{ at: NOW - 40 * MIN, percent: 1 }, { at: NOW - 35 * MIN, percent: 9 }], NOW)).toBeUndefined() // outside the window
+  })
+
+  test('runway: hits the limit before reset only when the burn says so', () => {
+    const calm = runwayOf(usage(29, 161 * MIN), [{ at: NOW - 10 * MIN, percent: 28 }, { at: NOW, percent: 29 }], NOW)
+    expect(calm?.hitsBeforeReset).toBe(false)
+    expect(Math.round(calm?.rate ?? 0)).toBe(6)
+    expect(Math.round(calm?.atReset ?? 0)).toBe(45)
+    const climb = [{ at: NOW - 10 * MIN, percent: 87 }, { at: NOW, percent: 91 }] // 24%/h: the last 9% take 22.5 min
+    expect(runwayOf(usage(91, 60 * MIN), climb, NOW)?.hitsBeforeReset).toBe(true) // resets in 60 min: runs out first
+    expect(runwayOf(usage(91, 18 * MIN), climb, NOW)?.hitsBeforeReset).toBe(false) // resets in 18 min: just makes it
+    expect(runwayOf(usage(100), [], NOW)?.hitsBeforeReset).toBe(true) // already at the limit
+    expect(runwayOf({ rateLimits: [] }, [], NOW)).toBeUndefined()
+  })
+
+  test('status line: calm and the stop-new-work warning', () => {
+    const calm = hudStatusText(usage(29, 161 * MIN, { context: { percent: 15 }, rateLimits: [
+      { kind: 'five_hour', percentUsed: 29, resetsAt: new Date(NOW + 161 * MIN).toISOString() }, { kind: 'seven_day', percentUsed: 79 }] }),
+      [{ at: NOW - 10 * MIN, percent: 28 }, { at: NOW, percent: 29 }], NOW, '▶ 1 ทำอยู่', 'th')
+    expect(calm).toBe('◢ 5H 29% ▰▰▰▱▱▱▱▱▱▱ T-02:41 · burn 6%/h → ถึงรีเซ็ต ~45% │ 7D 79% │ CTX 15% │ ▶ 1 ทำอยู่')
+    const hot = hudStatusText(usage(91, 60 * MIN), [{ at: NOW - 10 * MIN, percent: 87 }, { at: NOW, percent: 91 }], NOW, undefined, 'en')
+    expect(hot?.startsWith('⚠ 5H 91%')).toBe(true)
+    expect(hot).toContain('T-01:00 · burn 24%/h → hits ≈')
+    expect(hot).toContain('stop new work')
+    expect(hudStatusText(undefined, [], NOW, undefined, 'th')).toBeUndefined()
+    expect(hudStatusText({ context: { percent: 15 } }, [], NOW, undefined, 'th')).toBe('CTX 15%')
+  })
+
+  test('crew status adds the DoD of runs still to review', () => {
+    const dod = { passed: 3, failed: 0, inconclusive: 1, judgment: 0, total: 4 }
+    const runs = [run({ status: 'completed', endedAt: NOW, gate: { mechanical: 'PASS', summary: '', dod } })]
+    expect(crewStatusText(runs, NOW, BOX, undefined, 'th')).toBe('◎ 1 รอตรวจ  DoD 3/4 · 1 ?')
+    expect(crewStatusText([run({})], NOW, BOX, undefined, 'th')).toBe('▶ 1 ทำอยู่')
+    expect(crewStatusText([], NOW, BOX, undefined, 'th')).toBeUndefined()
+  })
+
+  test('pane rows: big number, RESET, BURN, ring, 7D and CTX within the width', () => {
+    const rows = hudRows(usage(29, 161 * MIN, { context: { percent: 15 }, rateLimits: [
+      { kind: 'five_hour', percentUsed: 29, resetsAt: new Date(NOW + 161 * MIN).toISOString() }, { kind: 'seven_day', percentUsed: 79 }] }),
+      [{ at: NOW - 10 * MIN, percent: 28 }, { at: NOW, percent: 29 }], NOW, 'en', 48)
+    const text = rows.map(r => r.map(seg => seg.text).join(''))
+    expect(text[0].startsWith('▀▀█ █▀█')).toBe(true)
+    expect(text[0]).toContain('5H WINDOW')
+    expect(text[1]).toContain('█▀▀ ▀▀█ %')
+    expect(text[1]).toContain('RESET T-02:41')
+    expect(text[2]).toContain('BURN  6%/h')
+    expect(text[3]).toBe('▰'.repeat(14) + '▱'.repeat(10))
+    expect(text[4]).toBe('▱'.repeat(24) + '   48 seg')
+    expect(text[5]).toBe('7D  79% ▰▰▰▰▰▰▰▰▱▱  CTX 15% ▰▱▱▱▱')
+    expect(text.every(t => widthOf(t) <= 48)).toBe(true)
+    expect(hudRows(undefined, [], NOW, 'en', 40).map(r => r.map(s => s.text).join(''))).toEqual(['no usage data yet'])
+    const narrow = hudRows(usage(29, 161 * MIN), [], NOW, 'en', 20)
+    expect(narrow.every(r => widthOf(r.map(s => s.text).join('')) <= 20)).toBe(true)
+  })
+})
+
+describe('DoD and the contract viewer', () => {
+  const dod = { passed: 2, failed: 1, inconclusive: 1, judgment: 1, total: 5 }
+
+  test('gate summaries carry the DoD and verdict', () => {
+    const gate = gateSummary({ mechanical: 'FAIL', verdict: 'ISSUES', dod, checks: [{ name: 'acceptance', status: 'FAIL', detail: '1 of 5 acceptance criteria failed' }] })
+    expect(gate).toEqual({ mechanical: 'FAIL', summary: 'acceptance: 1 of 5 acceptance criteria failed', dod, verdict: 'ISSUES' })
+    expect(gateSummary({ mechanical: 'PASS', checks: [] })).toEqual({ mechanical: 'PASS', summary: '' }) // v1 gate: unchanged shape
+    expect(dodOf({ dod: { total: 0 } })).toBeUndefined()
+    expect(dodText(dod)).toBe('DoD 2/5 · 1 fail · 1 ? · 1 ◇')
+    expect(dodMarks(dod).map(s => s.text).join('')).toBe('✓✓✗○◇')
+    const text = wakeMessage([run({ status: 'completed', endedAt: NOW, gate: { mechanical: 'PASS', summary: '', dod: { ...dod, failed: 0 }, verdict: 'INCONCLUSIVE' } })], NOW)
+    expect(text).toContain('gate MECHANICAL PASS, DoD 2/5 · 1 ? · 1 ◇ - INCONCLUSIVE: a proof could not run, that is not a pass')
+  })
+
+  const json = JSON.stringify({
+    run: 'run_2', version: 2, type: 'bug', objective: ['Stop B renaming A files'], promise: ['P-041 files survive'],
+    scope: ['`crates/store/**`'], do_not: ['`migrations/**`'], verify: ['`cargo test`'],
+    acceptance: [
+      { n: 1, text: 'B cannot rename', proof: 'test ws_rename_denied', status: 'PASS', detail: 'passed' },
+      { n: 2, text: 'ADR written', proof: 'docs/adr/0007', status: 'INCONCLUSIVE', detail: 'no file yet' },
+    ],
+    rounds: [
+      { round: 1, runId: 'run_1', kind: 'contract', text: 'OBJECTIVE\nStop B renaming A files' },
+      { round: 2, runId: 'run_2', kind: 'correction', text: 'REVIEW RESULT: FAIL\n- AC 2' },
+    ],
+    lastGate: { verdict: 'INCONCLUSIVE', dod: { passed: 1, failed: 0, inconclusive: 1, judgment: 0, total: 2 } },
+  })
+
+  test('the zcrew contract JSON parses into a view', () => {
+    const view = parseContractView(json)
+    expect(view?.rounds.map(r => [r.round, r.kind])).toEqual([[1, 'contract'], [2, 'correction']])
+    expect(view?.dod?.passed).toBe(1)
+    expect(view?.gateVerdict).toBe('INCONCLUSIVE')
+    expect(view?.doNot).toEqual(['`migrations/**`'])
+    expect(parseContractView('nope')).toBeUndefined()
+    expect(parseContractView('{"run":"x"}')).toBeUndefined()
+    expect(pickRound(view!, 1)?.runId).toBe('run_1')
+    expect(pickRound(view!, 9)?.round).toBe(2) // unknown round: the latest
+  })
+
+  test('viewer rows: sections, DoD with proofs, then the chosen round', () => {
+    const view = parseContractView(json)!
+    const lines = contractRows(view, 2, 60, 'en').map(r => r.map(s => s.text).join(''))
+    expect(lines[0].startsWith('━ OBJECTIVE ━')).toBe(true)
+    expect(lines).toContain('P-041 files survive')
+    expect(lines).toContain('✓ `crates/store/**`')
+    expect(lines).toContain('✗ DO NOT `migrations/**`')
+    expect(lines.some(l => l.startsWith('━ DoD (ACCEPTANCE → PROOF) 1/2'))).toBe(true)
+    expect(lines).toContain('✓ 1 B cannot rename')
+    expect(lines).toContain('    proof: docs/adr/0007 · INCONCLUSIVE · no file yet')
+    expect(lines.some(l => l.startsWith('━ R2 · correction · run_2'))).toBe(true)
+    expect(lines[lines.length - 1]).toBe('- AC 2')
+    expect(lines.every(l => widthOf(l) <= 60)).toBe(true)
+    const first = contractRows(view, 1, 60, 'en').map(r => r.map(s => s.text).join(''))
+    expect(first.some(l => l.startsWith('━ R1 · first contract · run_1'))).toBe(true)
+  })
+
+  test('old records and long prompts', () => {
+    const old = parseContractView(JSON.stringify({ run: 'r', version: 1, rounds: [{ round: 1, kind: 'contract', text: null }], acceptance: [] }))!
+    const lines = contractRows(old, undefined, 60, 'th').map(r => r.map(s => s.text).join(''))
+    expect(lines).toContain('(contract v1: ไม่ได้ระบุ)')
+    expect(lines.some(l => l.includes('ยังไม่ได้ gate'))).toBe(true)
+    expect(lines[lines.length - 1]).toContain('ไม่ได้เก็บไว้')
+    const long = parseContractView(JSON.stringify({ run: 'r', rounds: [{ round: 1, kind: 'contract', text: Array.from({ length: 50 }, (_, i) => `line ${i}`).join('\n') }] }))!
+    const out = contractRows(long, 1, 60, 'en', 10).map(r => r.map(s => s.text).join(''))
+    expect(out[out.length - 1]).toBe('… 40 more lines (zcrew contract r --round 1)')
   })
 })

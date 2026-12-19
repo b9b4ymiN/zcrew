@@ -144,9 +144,9 @@ test('session.measure paints usage on the status line, runs or not', async ($, o
     changed: ['context'],
   } as never)
   expect(measured).toEqual({ changed: ['context'] }) // next(e) passed through untouched
-  expect(statuses[statuses.length - 1]).toBe('◆ 42% ctx   ◆ 23% 5h   ◆ 61% 7d') // no runs: usage alone
+  expect(statuses[statuses.length - 1]).toBe('◢ 5H 23% ▰▰▱▱▱▱▱▱▱▱ │ 7D 61% │ CTX 42%') // no runs: usage alone (HUD)
   await $.tool.call({ tool: START, prompt: CONTRACT } as never)
-  expect(statuses[statuses.length - 1]).toBe('◆ 42% ctx   ◆ 23% 5h   ◆ 61% 7d  ┃  ▶ 1 ทำอยู่')
+  expect(statuses[statuses.length - 1]).toBe('◢ 5H 23% ▰▰▱▱▱▱▱▱▱▱ │ 7D 61% │ CTX 42% │ ▶ 1 ทำอยู่')
 })
 
 test('session.start paints usage read from the engine', async ($, on) => {
@@ -158,7 +158,7 @@ test('session.start paints usage read from the engine', async ($, on) => {
   on('command.register', () => ({ value: {} }) as never)
   on('ui.status', ($, e) => { statuses.push(e.text); return { value: undefined } as never })
   await $.session.start({ cwd: '/work' } as never)
-  expect(statuses[statuses.length - 1]).toBe('◆ 15% ctx')
+  expect(statuses[statuses.length - 1]).toBe('CTX 15%')
 })
 
 test('showUsage off leaves the status line as it was', { options: { showUsage: false } }, async ($, on) => {
@@ -658,3 +658,23 @@ test('a worker nearing its context window shows a row, a band flag and one toast
   expect(await band.find({ type: 'Text', text: /⚠ ctx 85%/ } as never)).toBeDefined()
   await pane.unmount()
 })
+
+test('the HUD status line warns to stop new work when the 5h window will run out before reset', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const statuses: (string | undefined)[] = []
+  const resetsAt = new Date(1_000_000 + 60 * 60_000).toISOString() // resets in 60 min
+  on('session.measure', () => ({ changed: ['context'] }) as never)
+  on('ui.status', ($, e) => { statuses.push(e.text); return { value: undefined } as never })
+  const measure = (percentUsed: number) => $.session.measure({
+    context: { window: 200_000, percent: 30 }, rateLimits: [{ kind: 'five_hour', percentUsed, resetsAt }], changed: ['context'],
+  } as never)
+  await measure(80)
+  await clock.advance(10 * 60_000)
+  await measure(88) // 8% in 10 min = 48%/h: 100% in 15 min, reset in 50
+  const last = statuses[statuses.length - 1] ?? ''
+  expect(last.startsWith('⚠ 5H 88%')).toBe(true)
+  expect(last).toContain('T-00:50')
+  expect(last).toContain('48%/h')
+  expect(last).toContain('หยุดส่งงานใหม่')
+})
+

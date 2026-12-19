@@ -18,6 +18,9 @@ export type Live = {
   errors: number
 }
 
+/** A gate run's acceptance criteria by verdict (contract v2: `zcrew gate --json` `dod`). */
+export type Dod = { passed: number; failed: number; inconclusive: number; judgment: number; total: number }
+
 /** One worker run as the mod sees it. Times are epoch milliseconds. */
 export type RunView = {
   runId: string
@@ -35,7 +38,8 @@ export type RunView = {
   boxMs?: number
   endedAt?: number
   round: number
-  gate?: { mechanical: string; summary: string }
+  /** The last gate result: MECHANICAL, the failing checks, and (contract v2) the DoD counts and verdict. */
+  gate?: { mechanical: string; summary: string; dod?: Dod; verdict?: string }
   /** Why the run failed: the bridge's `failure` (kind, message, advice) or repeated agent-observe errors. */
   failure?: { kind: string; message: string; advice: string; resetsAt?: string }
   verdict?: string
@@ -58,8 +62,11 @@ export type RunView = {
   live?: Live
 }
 
+/** The contract viewer's state: which run's contract is open, which round, and what `zcrew contract` returned. */
+export type Viewer = { runId?: string; round?: number; loading?: boolean; error?: string; json?: string }
+
 declare module 'claude-code' {
   interface PluginState {
-    zcrew: { runs: Record<string, RunView> }
+    zcrew: { runs: Record<string, RunView>; viewer: Viewer }
   }
 }

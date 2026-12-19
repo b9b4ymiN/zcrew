@@ -1,5 +1,5 @@
 // Pure logic of the zcrew mod: no `$`, so every rule here is testable on its own.
-import type { Live, RunView } from '../types'
+import type { Dod, Live, RunView } from '../types'
 
 export type Lang = 'th' | 'en'
 
@@ -36,6 +36,12 @@ const WORDS = {
     lingering: 'งานเสร็จแต่มีโปรเซสค้าง',
     paneWorking: 'กำลังทำ', paneAttention: 'ต้องดู', paneReview: 'รอตรวจ', paneDone: 'เสร็จแล้ว',
     paneContext: 'บริบท', paneEdit: 'แก้', paneRun: 'รัน', paneLast: 'ล่าสุด', paneFiles: 'ไฟล์', paneTimes: 'ครั้ง',
+    hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'ชน', hudStop: 'ชนลิมิตก่อนรีเซ็ต · หยุดส่งงานใหม่',
+    hudAtReset: 'ถึงรีเซ็ต ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudNoUsage: 'ยังไม่มีข้อมูล usage',
+    orders: 'คำสั่ง', close: 'ปิด', prev: 'ก่อน', next: 'ถัดไป', correction: 'ข้อความแก้งาน', firstContract: 'คำสั่งแรก',
+    notKept: '(ไม่ได้เก็บไว้: run นี้เริ่มก่อน zcrew จะเก็บคำสั่งทุกรอบ)', notGated: 'ยังไม่ได้ gate',
+    moreLines: 'บรรทัดเพิ่ม', loading: 'กำลังโหลด contract…', noContract: 'อ่าน contract ไม่ได้',
+    v1: '(contract v1: ไม่ได้ระบุ)',
     failures: {
       quota: 'โควต้า GLM หมด', concurrency: 'worker เกินโควต้าพร้อมกัน (1302)', overload: 'z.ai ขัดข้อง',
       network: 'z.ai ขัดข้อง', model_timeout: 'โมเดลไม่ตอบ', app_server_exited: 'ZCode app-server ล่ม',
@@ -54,6 +60,12 @@ const WORDS = {
     lingering: 'done, but background jobs still run',
     paneWorking: 'Working', paneAttention: 'Needs you', paneReview: 'To review', paneDone: 'Done',
     paneContext: 'context', paneEdit: 'edit', paneRun: 'run', paneLast: 'last', paneFiles: 'files', paneTimes: 'runs',
+    hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'hits', hudStop: 'hits the limit before reset · stop new work',
+    hudAtReset: 'at reset ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudNoUsage: 'no usage data yet',
+    orders: 'orders', close: 'close', prev: 'prev', next: 'next', correction: 'correction', firstContract: 'first contract',
+    notKept: '(not kept: this run started before zcrew kept every round)', notGated: 'not gated yet',
+    moreLines: 'more lines', loading: 'loading the contract…', noContract: 'cannot read the contract',
+    v1: '(v1 contract: none named)',
     failures: {
       quota: 'GLM quota used up', concurrency: 'too many workers at once (1302)', overload: 'z.ai error',
       network: 'z.ai error', model_timeout: 'model timed out', app_server_exited: 'ZCode app-server died',
@@ -590,14 +602,47 @@ export function chromeText(usagePart: string | undefined, zcrewPart: string | un
   return parts.length ? parts.join('  ┃  ') : undefined
 }
 
-/** One line of the gate's JSON report for Claude. */
-export function gateSummary(report: Record<string, unknown> | undefined): { mechanical: string; summary: string } | undefined {
+/** A gate report's DoD counts (contract v2: one verdict per acceptance criterion), or undefined. */
+export function dodOf(report: Record<string, unknown> | undefined): Dod | undefined {
+  const d = parseSnapshot(report?.dod)
+  const n = (k: string) => (typeof d?.[k] === 'number' ? (d[k] as number) : 0)
+  if (!d || n('total') <= 0) return undefined
+  return { passed: n('passed'), failed: n('failed'), inconclusive: n('inconclusive'), judgment: n('judgment'), total: n('total') }
+}
+
+/** One line of the gate's JSON report for Claude, with its DoD counts and verdict when the gate gave them. */
+export function gateSummary(report: Record<string, unknown> | undefined): NonNullable<RunView['gate']> | undefined {
   if (!report || typeof report.mechanical !== 'string') return undefined
   const checks = Array.isArray(report.checks) ? (report.checks as Record<string, unknown>[]) : []
   const failing = checks.filter(c => c.status === 'FAIL').map(c => `${c.name}: ${c.detail}`)
   const warns = checks.filter(c => c.status === 'WARN').map(c => `${c.name}: ${c.detail}`)
   const summary = (failing.length ? failing : warns).join('; ').slice(0, 240)
-  return { mechanical: report.mechanical, summary }
+  const gate: NonNullable<RunView['gate']> = { mechanical: report.mechanical, summary }
+  const dod = dodOf(report)
+  if (dod) gate.dod = dod
+  if (typeof report.verdict === 'string') gate.verdict = report.verdict
+  return gate
+}
+
+/** `DoD 3/4` plus what is not a pass: `DoD 2/4 · 1 fail · 1 ?` (? = inconclusive, ◇ = yours to judge). */
+export function dodText(dod: Dod | undefined): string {
+  if (!dod) return ''
+  const bits = [`DoD ${dod.passed}/${dod.total}`]
+  if (dod.failed) bits.push(`${dod.failed} fail`)
+  if (dod.inconclusive) bits.push(`${dod.inconclusive} ?`)
+  if (dod.judgment) bits.push(`${dod.judgment} ◇`)
+  return bits.join(' · ')
+}
+
+/** DoD marks, one per criterion: ✓ pass, ✗ fail, ○ inconclusive, ◇ for the reviewer. */
+export function dodMarks(dod: Dod | undefined): Seg[] {
+  if (!dod) return []
+  return [
+    { text: '✓'.repeat(dod.passed), color: 'success' },
+    { text: '✗'.repeat(dod.failed), color: 'error' },
+    { text: '○'.repeat(dod.inconclusive), color: 'warning' },
+    { text: '◇'.repeat(dod.judgment), color: 'subtle' },
+  ].filter(seg => seg.text.length > 0)
 }
 
 /** The prompt that wakes Claude when runs end (English: it is for the model). */
@@ -612,6 +657,8 @@ export function wakeMessage(finished: RunView[], now: number): string {
     const took = minutes((run.endedAt ?? now) - run.startedAt)
     const gate = run.gate
       ? `gate MECHANICAL ${run.gate.mechanical}${run.gate.summary ? ` (${run.gate.summary})` : ''}`
+        + (run.gate.dod ? `, ${dodText(run.gate.dod)}` : '')
+        + (run.gate.verdict === 'INCONCLUSIVE' ? ' - INCONCLUSIVE: a proof could not run, that is not a pass' : '')
       : 'gate not run (run it yourself)'
     lines.push(`- ${run.runId} "${run.title}"${run.worker === 'codex' ? ' [Codex]' : ''}: ${run.status} after ${took} min${run.failure ? `: ${run.failure.message}` : ''}; ${gate}.`)
     if (run.failure) {
@@ -668,4 +715,305 @@ export function boxFromConfig(texts: (string | undefined)[]): number {
     if (typeof value === 'number' && value > 0) return value * 1000
   }
   return DEFAULT_BOX_MS
+}
+
+
+// --- sci-fi HUD (the Claude Code Pulse widget concept: A usage first, B light crew board) ---
+
+/** One reading of the 5-hour window, kept by the mod itself: the burn rate comes from these. */
+export type UsageSample = { at: number; percent: number }
+export const BURN_WINDOW_MS = 30 * 60_000 // burn rate over the last half hour
+export const BURN_MIN_SPAN_MS = 3 * 60_000 // fewer minutes than this: no rate yet
+export const MAX_SAMPLES = 240
+export const RING_SEGMENTS = 48
+export const HUD_HOT_PERCENT = 85
+
+/** The 5-hour window from `session.measure` / `session.usage()`: its percent and reset time (epoch ms). */
+export function fiveHourOf(usage: UsageView | undefined): { percent: number; resetsAt?: number } | undefined {
+  const limit = usage?.rateLimits?.find(l => l.kind === 'five_hour')
+  if (!limit || typeof limit.percentUsed !== 'number' || !Number.isFinite(limit.percentUsed)) return undefined
+  const at = limit.resetsAt ? new Date(limit.resetsAt).getTime() : NaN
+  return { percent: limit.percentUsed, ...(Number.isFinite(at) ? { resetsAt: at } : {}) }
+}
+
+/** The samples with one more reading. A lower percent means the window reset: start over. */
+export function addSample(samples: UsageSample[], at: number, percent: number): UsageSample[] {
+  const last = samples[samples.length - 1]
+  if (last && percent < last.percent - 0.5) return [{ at, percent }]
+  if (last && last.at === at) return [...samples.slice(0, -1), { at, percent }]
+  const kept = samples.filter(s => at - s.at <= 2 * BURN_WINDOW_MS)
+  return [...kept, { at, percent }].slice(-MAX_SAMPLES)
+}
+
+/** Percent per hour over the last BURN_WINDOW_MS, from the oldest to the newest sample in it. */
+export function burnRate(samples: UsageSample[], now: number): number | undefined {
+  const recent = samples.filter(s => now - s.at <= BURN_WINDOW_MS)
+  if (recent.length < 2) return undefined
+  const first = recent[0]
+  const last = recent[recent.length - 1]
+  const span = last.at - first.at
+  if (span < BURN_MIN_SPAN_MS) return undefined
+  return Math.max(0, ((last.percent - first.percent) / span) * 3_600_000)
+}
+
+/** Where the 5-hour window is heading: reset countdown, burn rate, when it would hit 100%. */
+export type Runway = { percent: number; resetIn?: number; rate?: number; hitAt?: number; atReset?: number; hitsBeforeReset: boolean }
+
+export function runwayOf(usage: UsageView | undefined, samples: UsageSample[], now: number): Runway | undefined {
+  const five = fiveHourOf(usage)
+  if (!five) return undefined
+  const rate = burnRate(samples, now)
+  const resetIn = five.resetsAt !== undefined ? Math.max(0, five.resetsAt - now) : undefined
+  const runway: Runway = { percent: five.percent, hitsBeforeReset: five.percent >= 100 }
+  if (resetIn !== undefined) runway.resetIn = resetIn
+  if (rate !== undefined) {
+    runway.rate = rate
+    if (rate > 0 && five.percent < 100) runway.hitAt = now + ((100 - five.percent) / rate) * 3_600_000
+    if (resetIn !== undefined) runway.atReset = Math.min(100, five.percent + rate * (resetIn / 3_600_000))
+    if (runway.hitAt !== undefined && five.resetsAt !== undefined && runway.hitAt < five.resetsAt) runway.hitsBeforeReset = true
+  }
+  return runway
+}
+
+/** `T-02:41`: hours and minutes left, rounded up so T-00:00 means now. */
+export function countdown(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 60_000))
+  return `T-${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
+}
+
+/** A local clock time, `14:20`. */
+export function clockOf(at: number): string {
+  const d = new Date(at)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+const BIG: Record<string, [string, string, string]> = {
+  '0': ['█▀█', '█ █', '▀▀▀'], '1': ['▀█ ', ' █ ', '▀▀▀'], '2': ['▀▀█', '█▀▀', '▀▀▀'], '3': ['▀▀█', ' ▀█', '▀▀▀'],
+  '4': ['█ █', '▀▀█', '  ▀'], '5': ['█▀▀', '▀▀█', '▀▀▀'], '6': ['█▀▀', '█▀█', '▀▀▀'], '7': ['▀▀█', '  █', '  ▀'],
+  '8': ['█▀█', '█▀█', '▀▀▀'], '9': ['█▀█', '▀▀█', '▀▀▀'],
+}
+
+/** A whole number 0-100 as three rows of block digits (`29` -> `▀▀█ █▀█` / `█▀▀ ▀▀█` / `▀▀▀ ▀▀▀`). */
+export function bigNumber(n: number): [string, string, string] {
+  const digits = String(Math.max(0, Math.min(100, Math.round(n)))).split('')
+  const rows: [string[], string[], string[]] = [[], [], []]
+  for (const d of digits) BIG[d].forEach((row, i) => rows[i].push(row))
+  return [rows[0].join(' '), rows[1].join(' '), rows[2].join(' ')]
+}
+
+/** The 48-segment ring as two rows of 24 (`▰` used, `▱` left); the first row fills first. */
+export function ring(percent: number, segments = RING_SEGMENTS): [string, string] {
+  const half = Math.floor(segments / 2)
+  const filled = Math.max(0, Math.min(segments, Math.round((percent / 100) * segments)))
+  const row = (from: number) => {
+    const on = Math.max(0, Math.min(half, filled - from))
+    return '▰'.repeat(on) + '▱'.repeat(half - on)
+  }
+  return [row(0), row(half)]
+}
+
+/** How hot the window reads: red once it will hit the limit before reset or passes 85%. */
+export function runwayLevel(runway: Runway): 'claude' | 'warning' | 'error' {
+  if (runway.hitsBeforeReset || runway.percent >= HUD_HOT_PERCENT) return 'error'
+  if (runway.percent >= 60 || (runway.atReset ?? 0) >= HUD_HOT_PERCENT) return 'warning'
+  return 'claude'
+}
+
+/** The burn tail shared by the status line and the pane: `burn 6%/h → ถึงรีเซ็ต ~45%` or the stop warning. */
+export function burnText(runway: Runway, lang: Lang): string {
+  const w = words(lang)
+  if (runway.rate === undefined) return ''
+  let text = `${Math.round(runway.rate)}%/h`
+  if (runway.hitsBeforeReset) text += ` → ${w.hudHit} ≈${runway.hitAt !== undefined ? clockOf(runway.hitAt) : 'now'} · ${w.hudStop}`
+  else if (runway.atReset !== undefined) text += ` → ${w.hudAtReset}${Math.round(runway.atReset)}%`
+  return text
+}
+
+/**
+ * The sci-fi status line: the 5-hour window first (number, 10-cell meter, T- countdown, burn rate,
+ * the stop warning when it will hit the limit before reset), then 7D and context, then the crew.
+ * `$.ui.status` takes plain text, so the alarm is the ⚠ mark and words, not a color.
+ */
+export function hudStatusText(usage: UsageView | undefined, samples: UsageSample[], now: number, crew: string | undefined, lang: Lang): string | undefined {
+  const parts: string[] = []
+  const runway = runwayOf(usage, samples, now)
+  if (runway) {
+    let five = `${runway.hitsBeforeReset ? '⚠' : '◢'} 5H ${Math.round(runway.percent)}% ${meter(runway.percent, 10)}`
+    if (runway.resetIn !== undefined) five += ` ${countdown(runway.resetIn)}`
+    const burn = burnText(runway, lang)
+    if (burn) five += ` · burn ${burn}`
+    parts.push(five)
+  }
+  const seven = usage?.rateLimits?.find(l => l.kind === 'seven_day')
+  if (seven && typeof seven.percentUsed === 'number') parts.push(`7D ${Math.round(seven.percentUsed)}%`)
+  const ctxPercent = usage?.context?.percent
+  if (typeof ctxPercent === 'number') parts.push(`CTX ${Math.round(ctxPercent)}%`)
+  if (crew) parts.push(crew)
+  return parts.length ? parts.join(' │ ') : undefined
+}
+
+/** The crew part of the status line: the run counts plus the DoD of the runs gated so far. */
+export function crewStatusText(runs: RunView[], now: number, boxMs: number, cap: CapView | undefined, lang: Lang): string | undefined {
+  const counts = statusText(runs, now, boxMs, cap, lang)
+  if (!counts) return undefined
+  const gated = runs.filter(r => r.gate?.dod && !r.verdict)
+  if (gated.length === 0) return counts
+  const sum = gated.reduce((d, r) => {
+    const g = r.gate?.dod as Dod
+    return { passed: d.passed + g.passed, failed: d.failed + g.failed, inconclusive: d.inconclusive + g.inconclusive, judgment: d.judgment + g.judgment, total: d.total + g.total }
+  }, { passed: 0, failed: 0, inconclusive: 0, judgment: 0, total: 0 } as Dod)
+  return `${counts}  ${dodText(sum)}`
+}
+
+/** The pane's USAGE block as colored rows: big 5H number beside RESET / BURN, the ring, then 7D and CTX. */
+export function hudRows(usage: UsageView | undefined, samples: UsageSample[], now: number, lang: Lang, width: number): Seg[][] {
+  const w = words(lang)
+  const runway = runwayOf(usage, samples, now)
+  const rows: Seg[][] = []
+  if (!runway) {
+    rows.push([{ text: w.hudNoUsage, dim: true }])
+  } else {
+    const color = runwayLevel(runway)
+    const big = bigNumber(runway.percent)
+    const bigW = widthOf(big[0]) + 2
+    const pad = (text: string) => text + ' '.repeat(Math.max(1, bigW + 3 - widthOf(text)))
+    const burn = burnText(runway, lang)
+    const side: Seg[][] = [
+      [{ text: w.hudWindow, color: 'subtle' }],
+      [{ text: `${w.hudReset} `, color: 'subtle' }, { text: runway.resetIn !== undefined ? countdown(runway.resetIn) : '—', color, bold: true }],
+      [{ text: `${w.hudBurn}  `, color: 'subtle' }, { text: burn || '—', color: runway.hitsBeforeReset ? 'error' : 'warning' }],
+    ]
+    big.forEach((line, i) => {
+      rows.push([{ text: pad(i === 1 ? `${line} %` : line), color, bold: true }, ...side[i]])
+    })
+    const [a, b] = ring(runway.percent)
+    rows.push([{ text: a.replace(/▱+$/, ''), color }, { text: a.match(/▱*$/)?.[0] ?? '', color: 'subtle' }])
+    rows.push([{ text: b.replace(/▱+$/, ''), color }, { text: b.match(/▱*$/)?.[0] ?? '', color: 'subtle' }, { text: `   ${RING_SEGMENTS} seg`, dim: true }])
+  }
+  const tail: Seg[] = []
+  const seven = usage?.rateLimits?.find(l => l.kind === 'seven_day')
+  if (seven && typeof seven.percentUsed === 'number') {
+    tail.push({ text: `7D  ${Math.round(seven.percentUsed)}% ${meter(seven.percentUsed, 10)}`, color: levelOf(seven.percentUsed) })
+  }
+  const ctxPercent = usage?.context?.percent
+  if (typeof ctxPercent === 'number') {
+    if (tail.length) tail.push({ text: '  ' })
+    tail.push({ text: 'CTX ', color: 'subtle' }, { text: `${Math.round(ctxPercent)}% ${meter(ctxPercent, 5)}`, color: levelOf(ctxPercent) })
+  }
+  if (tail.length) rows.push(tail)
+  return rows.map(row => clipRow(row, width))
+}
+
+/** A row cut to the pane's width, segment by segment. */
+export function clipRow(row: Seg[], width: number): Seg[] {
+  const out: Seg[] = []
+  let used = 0
+  for (const seg of row) {
+    const room = width - used
+    if (room <= 0) break
+    const text = widthOf(seg.text) <= room ? seg.text : fitText(seg.text, room)
+    out.push({ ...seg, text })
+    used += widthOf(text)
+  }
+  return out
+}
+
+/** `━ TITLE ━━━━` across the pane. */
+export function rule(title: string, width: number): string {
+  return `━ ${title} ${'━'.repeat(Math.max(1, width - widthOf(title) - 3))}`
+}
+
+// --- contract viewer: what the commander sent a worker, round by round (`zcrew contract --json`) ---
+
+export type ContractCriterion = { n: number; text: string; proof: string; status?: string; detail?: string }
+export type ContractRound = { round: number; runId?: string; at?: number; kind: string; text?: string; truncated?: boolean }
+export type ContractView = {
+  run: string; version: number; type?: string; objective: string[]; promise: string[]; scope: string[]; doNot: string[]
+  verify: string[]; acceptance: ContractCriterion[]; rounds: ContractRound[]; dod?: Dod; gateVerdict?: string
+}
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : [])
+
+/** The `zcrew contract --json` output as the viewer needs it, or undefined when it is not one. */
+export function parseContractView(json: unknown): ContractView | undefined {
+  const d = parseSnapshot(json)
+  if (!d || !Array.isArray(d.rounds)) return undefined
+  const last = parseSnapshot(d.lastGate)
+  const rounds: ContractRound[] = (d.rounds as unknown[]).map((r, i) => {
+    const x = parseSnapshot(r) ?? {}
+    return {
+      round: typeof x.round === 'number' ? x.round : i + 1,
+      ...(x.runId ? { runId: String(x.runId) } : {}),
+      ...(typeof x.at === 'number' ? { at: x.at } : {}),
+      kind: String(x.kind ?? (i ? 'correction' : 'contract')),
+      ...(typeof x.text === 'string' ? { text: x.text } : {}),
+      ...(x.truncated === true ? { truncated: true } : {}),
+    }
+  })
+  const acceptance: ContractCriterion[] = (Array.isArray(d.acceptance) ? d.acceptance : []).map((a, i) => {
+    const x = parseSnapshot(a) ?? {}
+    return {
+      n: typeof x.n === 'number' ? x.n : i + 1, text: String(x.text ?? ''), proof: String(x.proof ?? ''),
+      ...(typeof x.status === 'string' ? { status: x.status } : {}),
+      ...(typeof x.detail === 'string' ? { detail: x.detail } : {}),
+    }
+  })
+  const view: ContractView = {
+    run: String(d.run ?? ''), version: typeof d.version === 'number' ? d.version : 1,
+    objective: strings(d.objective), promise: strings(d.promise), scope: strings(d.scope), doNot: strings(d.do_not),
+    verify: strings(d.verify), acceptance, rounds,
+  }
+  if (typeof d.type === 'string') view.type = d.type
+  const dod = dodOf(last)
+  if (dod) view.dod = dod
+  if (typeof last?.verdict === 'string') view.gateVerdict = last.verdict
+  return view
+}
+
+const AC_MARK: Record<string, Seg> = {
+  PASS: { text: '✓', color: 'success' }, FAIL: { text: '✗', color: 'error' },
+  INCONCLUSIVE: { text: '○', color: 'warning' }, JUDGMENT: { text: '◇', color: 'subtle' },
+}
+
+/** The round to show: the one asked for when it exists, else the latest. */
+export function pickRound(view: ContractView, round: number | undefined): ContractRound | undefined {
+  return view.rounds.find(r => r.round === round) ?? view.rounds[view.rounds.length - 1]
+}
+
+/** The contract viewer's rows: OBJECTIVE, PROMISE, TYPE, SCOPE / DO NOT, the DoD (each criterion with its
+ *  proof and the gate's verdict), then the chosen round's text, at most `maxText` lines of it. */
+export function contractRows(view: ContractView, round: number | undefined, width: number, lang: Lang, maxText = 40): Seg[][] {
+  const w = words(lang)
+  const rows: Seg[][] = []
+  const line = (text: string, seg: Partial<Seg> = {}) => rows.push(clipRow([{ text, ...seg }], width))
+  line(rule('OBJECTIVE', width), { color: 'subtle' })
+  for (const t of view.objective.length ? view.objective : ['—']) line(t)
+  line(rule('PROMISE', width), { color: 'subtle' })
+  if (view.promise.length) view.promise.forEach(t => line(t, { color: 'claude' }))
+  else line(w.v1, { dim: true })
+  rows.push(clipRow([{ text: rule('TYPE', 8), color: 'subtle' }, { text: ` ${view.type ?? '—'}` }], width))
+  line(rule('SCOPE / DO NOT', width), { color: 'subtle' })
+  for (const t of view.scope) rows.push(clipRow([{ text: '✓ ', color: 'success' }, { text: t }], width))
+  for (const t of view.doNot) rows.push(clipRow([{ text: '✗ DO NOT ', color: 'error' }, { text: t }], width))
+  const dodHead = view.dod ? ` ${view.dod.passed}/${view.dod.total}` : ` · ${w.notGated}`
+  line(rule(`DoD (ACCEPTANCE → PROOF)${dodHead}`, width), { color: 'subtle' })
+  for (const ac of view.acceptance) {
+    const mark = (ac.status && AC_MARK[ac.status]) || { text: '·', color: 'subtle' }
+    rows.push(clipRow([mark, { text: ` ${ac.n} ${ac.text}` }], width))
+    const why = ac.status && ac.status !== 'PASS' && ac.detail ? ` · ${ac.status} · ${ac.detail}` : ''
+    rows.push(clipRow([{ text: `    proof: ${ac.proof || '—'}`, dim: true }, ...(why ? [{ text: why, color: mark.color }] : [])], width))
+  }
+  const pick = pickRound(view, round)
+  if (pick) {
+    const label = pick.round > 1 ? w.correction : w.firstContract
+    line(rule(`R${pick.round} · ${label}${pick.runId ? ` · ${pick.runId}` : ''}`, width), { color: 'claude' })
+    if (pick.text === undefined) line(w.notKept, { dim: true })
+    else {
+      const lines = pick.text.split(/\r?\n/)
+      lines.slice(0, maxText).forEach(t => line(t.length ? t : ' '))
+      if (lines.length > maxText) line(`… ${lines.length - maxText} ${w.moreLines} (zcrew contract ${view.run} --round ${pick.round})`, { dim: true })
+      if (pick.truncated) line('… (cut at 64000 characters)', { dim: true })
+    }
+  }
+  return rows
 }

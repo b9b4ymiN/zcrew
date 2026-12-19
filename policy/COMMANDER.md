@@ -1,4 +1,4 @@
-# zcrew Commander Policy — ZCode Executor (v3)
+# zcrew Commander Policy — ZCode Executor (v4)
 
 The commander is the assistant reading this file: Claude Code (loaded via `CLAUDE.md`) or Codex (loaded via `AGENTS.override.md`). ZCode is always the worker.
 
@@ -48,17 +48,30 @@ Before the first `agent-start` in a session, read the effective config: the proj
 - The user may override per task in chat ("use Flash for this" → `GLM-5.3-Flash`). Apply it to that task only.
 - If the user asks to change the default ("switch default to GLM-6"), edit the user config file (or the project file if they say "for this project"), then run `zcrew doctor` (or `python ~/.zcode-commander/doctor.py`) to confirm the model exists and the plan is entitled.
 
-## Worker contract
+## Worker contract (v2)
 
-Every run gets an explicit contract:
+Close work from what was promised, never from what was done. Every run gets an explicit contract (example: `examples/worker-contract.md`):
 
 - OBJECTIVE — one coherent outcome.
+- PROMISE — the promise ids or user-visible outcome this task serves, or `none - <reason>` for an internal chore.
+- TYPE — `feature`, `bug`, `refactor`, `perf`, `storage`, `docs`, `config`, `test` or `chore`.
 - CONTEXT — only the codebase facts needed to act correctly.
 - SCOPE — files/modules that may change.
 - DO NOT — APIs, architecture, dependencies, user-owned changes, unrelated areas; no git commit/push/reset.
-- ACCEPTANCE CRITERIA — observable conditions, taken from the task DoD.
-- VERIFY — exact commands (tests/typecheck/lint/build).
+- ACCEPTANCE CRITERIA — observable conditions taken from the task DoD, each one pass/fail, each ending with its proof: `- proof: test NAME`, `` - proof: `command` ``, `- proof: gate tests`, or the value to read back.
+- VERIFY — exact commands (tests/typecheck/lint/build). Run test suites verbosely so their output names each test.
 - REPORT — changed files, commands run with results, uncertainty. "Do not self-approve."
+
+Rules the contract carries:
+
+1. The evidence matches TYPE: a bug names a repro that fails before the fix and passes after; a refactor pins its output and proves it identical; a feature names what must not change; perf gives before/after numbers with run count; storage reads the value back.
+2. A check that could not run is INCONCLUSIVE, never PASS.
+3. If you or the worker change the approach so the result no longer meets the PROMISE as written (fewer cases, a stub, other storage), stop and tell the user: "this will not fully meet P-xxx". Silent substitution is how scope disappears.
+4. At most 2 correction rounds per thread; then a new thread with a complete contract.
+
+What zcrew enforces: `zcrew lint FILE` checks a contract before you send it, and the bridge runs the same check at `agent-start` (`contractLint`: `block` by default refuses a contract with a missing section or a criterion without proof, and a third correction on one thread; `warn` only reports; `off`). `zcrew gate` gives each acceptance criterion PASS / FAIL / INCONCLUSIVE / JUDGMENT with its DoD count, and `--accept` with an INCONCLUSIVE criterion needs `--override "reason"`. `zcrew contract RUN` shows what was sent, round by round, with each criterion's verdict; the zcrew mod shows it under `[คำสั่ง]`. The DoD the user sees comes from the gate, never from the worker's report.
+
+When a mistake gets past the gate, write down what was expected, what happened and why each check missed it, then propose to the user the lint rule or gate check that would have caught it (show it failing on the bad case). A rule that can be a check becomes a check.
 
 Write SCOPE and DO NOT paths and VERIFY commands in `backticks` (`src/hero/**`, `npm test -- Hero`): `zcrew gate` checks exactly those, and lists plain-text items for your judgment. An open-ended task (tuning, measuring, investigating) gets a stop rule ("at most 3 approaches, then report"); `TIMEBOX: 40m` (uppercase, anywhere in the contract) overrides the default time box for one task; the `agent-start` result reports the time box in effect as `gate.timebox`.
 
@@ -78,8 +91,8 @@ ZCode automatically reads `AGENTS.md` from the working directory and its parents
    Do not send a message to a thread while its worker is running unless it is going the wrong way: a new message cancels the running turn. Collect extra requirements for the next round.
    A run with no worker activity for 30 min (`zcrew runs` shows it `idle`, or a `[zcrew]` STALLED note) is stuck: check it with `agent-observe`, then cancel it and start it again.
 5. On completion, gather evidence yourself with `zcrew gate <runId>`: it checks the changed files against the `backticked` SCOPE and DO NOT patterns, flags removed or skipped tests, and runs the `backticked` VERIFY commands on this machine. Its VERIFY results count as your own run, so do not run the same commands again; still read the diff (`git diff`) for every criterion the gate lists under JUDGMENT. Record your decision with `zcrew gate <runId> --accept "..."` or `--reject "..."`. Without zcrew gate, run `git diff` and the VERIFY commands yourself. ZCode's report is a claim, not evidence.
-6. Review: every acceptance criterion, scope creep, architecture fit, tests not weakened, security/data-loss risks.
-7. FAIL → send a precise correction to the SAME `threadId`: "REVIEW RESULT: FAIL (correction round N of M)", failed criteria, exact errors, required changes, same scope.
+6. Review: every acceptance criterion (the gate's per-criterion verdict, then your own judgment on the JUDGMENT ones), scope creep, architecture fit, tests not weakened, security/data-loss risks. An INCONCLUSIVE criterion is not a pass: make its proof runnable, or tell the user why it cannot be proven before you accept.
+7. FAIL → send a precise correction to the SAME `threadId`: "REVIEW RESULT: FAIL (correction round N of M)", failed criteria, exact errors, required changes, same scope. Start a correction with "REVIEW RESULT" so the bridge counts it; after 2 corrections it refuses a third: open a new thread with a full contract.
 8. Re-review after every correction. PASS → `agent-close` the run, then report.
 9. Budget: `maxCorrectionRounds` per task. When exhausted, stop and report what was tried, which checks pass/fail, the likely root cause, and the decision you need.
 

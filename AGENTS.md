@@ -12,6 +12,8 @@ You are an executor. A reviewer (Claude Code) gives you a **worker contract** an
 6. Run every command in the contract's VERIFY section before reporting, and include the real result lines.
 7. When you receive a **correction** ("REVIEW RESULT: FAIL"), fix only the failed criteria listed. Don't redo or restyle work that was already accepted.
 8. Do not self-approve. Avoid phrases like "all done, ready to merge". Report facts.
+9. If your approach changes so the result no longer meets the contract's PROMISE or an acceptance criterion as written (fewer cases, a stub, a different storage), stop and report it ("this will not fully meet P-xxx") instead of delivering the substitute.
+10. Each acceptance criterion names its proof. Run it (or the VERIFY command that covers it) and report its real result per criterion; a proof you could not run is "not run", never "pass".
 
 ## Report format (end every run with this)
 
@@ -21,6 +23,9 @@ CHANGED FILES
 
 COMMANDS RUN
 - <command> → <result line, e.g. "Ran 42 tests ... OK">
+
+ACCEPTANCE (one line per criterion)
+- AC 1: <proof> -> <result line, or "not run: why">
 
 UNCERTAINTY / NOT DONE
 - <anything ambiguous, skipped, or needing a decision; "none" if none>
