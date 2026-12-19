@@ -19,6 +19,8 @@ export const OBSERVE_ERRORS_TO_FAIL = 3 // agent-observe errors in a row before 
 export const BACKGROUND_GRACE_MS = 90 * 1000
 // A running run whose engine revision has not moved for this long is stalled.
 export const STALL_MS = 30 * 60 * 1000
+export const CONTEXT_WARN_PERCENT = 85 // a worker's context share at which Claude is told once
+export const DEFAULT_CONTEXT_WINDOW = 500_000 // GLM-5.3, from ZCode's zcode-builtin.json; userConfig `contextWindow` overrides
 const LIVE_JOB = new Set(['pending', 'queued', 'starting', 'running', 'waiting', 'blocked'])
 
 const WORDS = {
@@ -33,7 +35,7 @@ const WORDS = {
     queuedFull: 'รอคิว (เต็มเพดาน)', waitFolder: 'รอโฟลเดอร์ว่าง', silent: 'เงียบ',
     lingering: 'งานเสร็จแต่มีโปรเซสค้าง',
     paneWorking: 'กำลังทำ', paneAttention: 'ต้องดู', paneReview: 'รอตรวจ', paneDone: 'เสร็จแล้ว',
-    paneEdit: 'แก้', paneRun: 'รัน', paneLast: 'ล่าสุด', paneFiles: 'ไฟล์', paneTimes: 'ครั้ง',
+    paneContext: 'บริบท', paneEdit: 'แก้', paneRun: 'รัน', paneLast: 'ล่าสุด', paneFiles: 'ไฟล์', paneTimes: 'ครั้ง',
     failures: {
       quota: 'โควต้า GLM หมด', concurrency: 'worker เกินโควต้าพร้อมกัน (1302)', overload: 'z.ai ขัดข้อง',
       network: 'z.ai ขัดข้อง', model_timeout: 'โมเดลไม่ตอบ', app_server_exited: 'ZCode app-server ล่ม',
@@ -51,7 +53,7 @@ const WORDS = {
     queuedFull: 'queued (worker cap full)', waitFolder: 'waiting for the folder', silent: 'silent',
     lingering: 'done, but background jobs still run',
     paneWorking: 'Working', paneAttention: 'Needs you', paneReview: 'To review', paneDone: 'Done',
-    paneEdit: 'edit', paneRun: 'run', paneLast: 'last', paneFiles: 'files', paneTimes: 'runs',
+    paneContext: 'context', paneEdit: 'edit', paneRun: 'run', paneLast: 'last', paneFiles: 'files', paneTimes: 'runs',
     failures: {
       quota: 'GLM quota used up', concurrency: 'too many workers at once (1302)', overload: 'z.ai error',
       network: 'z.ai error', model_timeout: 'model timed out', app_server_exited: 'ZCode app-server died',
@@ -411,8 +413,31 @@ export function liveOf(json: unknown, now: number): Live | undefined {
   const live: Live = { files: count(counts?.files_edited), commands: count(counts?.commands), errors: count(counts?.errors) }
   if (editing !== undefined) live.editing = editing
   if (command !== undefined) live.command = command
+  const context = data.last_context_tokens
+  if (typeof context === 'number' && Number.isFinite(context) && context >= 0) live.context = Math.trunc(context)
   if (typeof data.last_at_ms === 'number' && Number.isFinite(data.last_at_ms)) live.lastAt = Math.min(data.last_at_ms, now)
   return live
+}
+
+/** Share of the window a context fills, 0-100; undefined without a count or a usable window. */
+export function contextPercent(tokens: number | undefined, window: number): number | undefined {
+  if (tokens === undefined || !Number.isFinite(window) || window <= 0) return undefined
+  return Math.min(100, Math.round(tokens / window * 100))
+}
+
+const tokenText = (n: number) => (n < 1000 ? String(n) : `${Math.round(n / 1000)}k`)
+
+/** `▰▱▱▱▱ 19% · 93k`; only the tokens when the window is unknown; empty with no count. */
+export function contextText(tokens: number | undefined, window: number, _lang: Lang): string {
+  if (tokens === undefined) return ''
+  const percent = contextPercent(tokens, window)
+  return percent === undefined ? tokenText(tokens) : `${meter(percent)} ${percent}% · ${tokenText(tokens)}`
+}
+
+/** True when a reading moves from under the warning share to at or over it (a first hot reading counts). */
+export function contextCrossed(before: number | undefined, after: number | undefined): boolean {
+  if (after === undefined || after < CONTEXT_WARN_PERCENT) return false
+  return before === undefined || before < CONTEXT_WARN_PERCENT
 }
 
 /** Totals tail for the live card's last row: ` · แก้ 3 ไฟล์ · รัน 5 ครั้ง`, empty when nothing happened yet. */
@@ -466,7 +491,7 @@ export function paneSections(runs: RunView[], now: number, boxMs: number): PaneG
 }
 
 /** The band as colored rows: one summary line, then the runs that need someone, most urgent first. */
-export function bandRows(runs: RunView[], now: number, boxMs: number, lang: Lang, maxRows: number, cap?: CapView): Seg[][] {
+export function bandRows(runs: RunView[], now: number, boxMs: number, lang: Lang, maxRows: number, cap?: CapView, contextWindow = 0): Seg[][] {
   const w = words(lang)
   if (runs.length === 0) return []
   const stages = runs.map(r => stageOf(r, now, boxMs))
@@ -479,6 +504,8 @@ export function bandRows(runs: RunView[], now: number, boxMs: number, lang: Lang
   if (count('review')) parts.push({ text: `◎ ${count('review')} ${w.review}`, color: stageColor('review') })
   if (count('attention')) parts.push({ text: `✗ ${count('attention')} ${w.attention}`, color: stageColor('attention') })
   if (count('accepted')) parts.push({ text: `✓ ${count('accepted')} ${w.accepted}`, color: stageColor('accepted') })
+  const hot = Math.max(0, ...runs.filter(isActive).map(r => contextPercent(r.live?.context, contextWindow) ?? 0))
+  if (hot >= CONTEXT_WARN_PERCENT) parts.push({ text: `⚠ ctx ${hot}%`, color: 'warning' })
   if (working === 0 && count('queued') === 0 && count('review', 'attention') === 0) {
     return [[{ text: 'zcrew  ' }, { text: `✓ ${w.allDone} ${runs.length} ${w.tasks}`, color: 'success' }, ...tail]]
   }

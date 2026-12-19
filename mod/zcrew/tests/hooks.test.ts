@@ -614,3 +614,47 @@ test('the pane shows live activity sections, and a finished run takes one line',
   expect(await pane.find({ type: 'Text', text: 'ผ่าน' } as never)).toBeDefined() // its state right, no card rows
   await pane.unmount()
 })
+
+// A feed whose worker has 170k tokens in context: 85% of a 200k window.
+const SHOW_HOT_JSON = JSON.stringify({ ...JSON.parse(SHOW_JSON), last_context_tokens: 170_000 })
+
+test('a worker nearing its context window shows a row, a band flag and one toast', { options: { language: 'en', contextWindow: 200_000 }, timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  const toasts: string[] = []
+  let tokens = 100_000 // 50%: below the warning
+  on('tool.call', { tool: START }, () => ({ result: {}, text: JSON.stringify({ runId: 'run_1', status: 'running', revision: 1 }) }))
+  let observes = 0
+  on('mcp.call', () => {
+    observes += 1
+    return { value: { content: [{ type: 'text', text: JSON.stringify({ runId: 'run_1', status: 'running', revision: 1 + observes }) }], isError: false } } as never
+  })
+  on('process.run', ($, e) => {
+    const argv = [...(e as unknown as { argv: readonly string[] }).argv]
+    if (argv.includes('show')) return { value: { exitCode: 0, stdout: JSON.stringify({ ...JSON.parse(SHOW_HOT_JSON), last_context_tokens: tokens }), stderr: '' } } as never
+    if (argv.includes('cx')) return { value: { exitCode: 0, stdout: '{"runs":[]}', stderr: '' } } as never
+    if (argv.includes('capacity')) return { value: { exitCode: 0, stdout: CAP_JSON(false), stderr: '' } } as never
+    return { value: { exitCode: 0, stdout: '{}', stderr: '' } } as never
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  on('ui.toast', ($, e) => { toasts.push((e as unknown as { text: string }).text); return { value: undefined } as never })
+  for (const op of ['ui.status', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: '/work' } as never)
+  await $.tool.call({ tool: START, prompt: CONTRACT, cwd: '/work', threadId: 'th_7' } as never)
+  await clock.advance(15_000)
+  await clock.advance(15_000)
+  const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
+  expect(await pane.find({ type: 'Text', text: /context/ } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /▰▰▰▱▱ 50% · 100k/ } as never)).toBeDefined()
+  expect(toasts.filter(t => /context/.test(t))).toEqual([]) // 50%: nothing to warn about
+  tokens = 170_000 // 85%
+  await clock.advance(15_000)
+  await clock.advance(15_000)
+  await clock.advance(15_000) // still hot: no second toast
+  expect(await pane.find({ type: 'Text', text: /▰▰▰▰▱ 85% · 170k/ } as never)).toBeDefined()
+  expect(toasts.filter(t => /context/.test(t))).toEqual(['zcrew: Add the hero section. — context 85% (170k of 200k). Consider a fresh thread.'])
+  const band = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...BAND } as never)
+  expect(await band.find({ type: 'Text', text: /⚠ ctx 85%/ } as never)).toBeDefined()
+  await pane.unmount()
+})

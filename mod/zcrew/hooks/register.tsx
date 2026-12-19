@@ -27,8 +27,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { RunView } from '../types'
 import {
-  HANDS_FREE_LIMIT, SERVER, TERMINAL,
-  agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, chromeText, detailOf, fitPath, fitText, gateSummary, handsFreeNote, iconOf,
+  DEFAULT_CONTEXT_WINDOW, HANDS_FREE_LIMIT, SERVER, TERMINAL,
+  agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, chromeText, contextCrossed, contextPercent, contextText, detailOf, fitPath, fitText, gateSummary, handsFreeNote, iconOf,
   isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, recordIdOf, stageColor, stageOf,
   statusText, titleOf, turnOver, usageText, wakeMessage, widthOf, words,
 } from './model'
@@ -49,13 +49,14 @@ const CX_EAGER_MS = 2 * 60_000
 
 const runs = atom({ plugin: 'zcrew', key: 'runs' } as const, {} as Record<string, RunView>)
 
-type Options = { language?: string; handsFree?: boolean; showUsage?: boolean; python?: string; zcrewScript?: string }
+type Options = { language?: string; handsFree?: boolean; showUsage?: boolean; contextWindow?: number; python?: string; zcrewScript?: string }
 
 // Module state: rebuilt on reload (the runs themselves live in $.state).
 const ctx = {
   lang: 'th' as Lang,
   handsFree: true,
   showUsage: true,
+  contextWindow: DEFAULT_CONTEXT_WINDOW,
   python: 'python',
   script: '',
   boxMs: boxFromConfig([]),
@@ -150,12 +151,26 @@ async function readLive($: EngineInterface, run: RunView): Promise<void> {
     })
     if (res.exitCode !== 0) return
     const live = liveOf(res.stdout, await $.clock.now())
-    if (live) await patch($, run.runId, { live })
+    if (live) {
+      await patch($, run.runId, { live })
+      warnContext($, run, live.context)
+    }
   } catch {
     // no feed this tick: the card keeps its rows from the last good one
   } finally {
     ctx.living.delete(run.runId)
   }
+}
+
+// One toast per worker as its context passes CONTEXT_WARN_PERCENT: `run.live` still holds the last reading.
+function warnContext($: EngineInterface, run: RunView, tokens: number | undefined): void {
+  if (!contextCrossed(contextPercent(run.live?.context, ctx.contextWindow), contextPercent(tokens, ctx.contextWindow))) return
+  const percent = contextPercent(tokens, ctx.contextWindow)
+  const k = (n: number) => `${Math.round(n / 1000)}k`
+  const text = ctx.lang === 'th'
+    ? `zcrew: ${run.title} — context ${percent}% (${k(tokens ?? 0)} จาก ${k(ctx.contextWindow)}) ควรเปิด thread ใหม่`
+    : `zcrew: ${run.title} — context ${percent}% (${k(tokens ?? 0)} of ${k(ctx.contextWindow)}). Consider a fresh thread.`
+  try { $.ui.toast(text) } catch { /* no toast surface */ }
 }
 
 async function wake($: EngineInterface): Promise<void> {
@@ -408,6 +423,7 @@ export const register: Register = (on, options) => {
   ctx.lang = opts.language === 'en' ? 'en' : 'th'
   ctx.handsFree = opts.handsFree !== false
   ctx.showUsage = opts.showUsage !== false
+  ctx.contextWindow = typeof opts.contextWindow === 'number' && opts.contextWindow > 0 ? opts.contextWindow : DEFAULT_CONTEXT_WINDOW
   ctx.python = opts.python?.trim() || 'python'
   ctx.script = opts.zcrewScript?.trim() || ''
 
@@ -476,7 +492,7 @@ export const register: Register = (on, options) => {
     const list = await allRuns($)
     const now = await $.clock.now()
     if (e.props.hasSurvey || !bandVisible(list, now)) return next(e)
-    const rows = bandRows(list, now, ctx.boxMs, ctx.lang, e.props.maxRows, ctx.cap)
+    const rows = bandRows(list, now, ctx.boxMs, ctx.lang, e.props.maxRows, ctx.cap, ctx.contextWindow)
     if (rows.length === 0) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
     return (
@@ -549,6 +565,9 @@ export const register: Register = (on, options) => {
                   <Text bold wrap="truncate-end" color={stageColor(stage)}>{iconOf(run, now, ctx.boxMs)} {title}</Text>
                   {stage === 'running' || stage === 'near' ? (
                     <Text color={levelOf(fill * 100)}>{'  '}{bar(fill, barW)} {Math.round(fill * 100)}% · {minutes(now - since)}/{minutes(boxMs)} {ctx.lang === 'th' ? w.min : 'min'}</Text>
+                  ) : null}
+                  {live?.context !== undefined ? (
+                    <Text color={levelOf(contextPercent(live.context, ctx.contextWindow) ?? 0)} wrap="truncate-end">{'  '}{padLabel(`◧ ${w.paneContext}`)}{contextText(live.context, ctx.contextWindow, ctx.lang)}</Text>
                   ) : null}
                   {live?.editing !== undefined ? (
                     <Box flexDirection="row">

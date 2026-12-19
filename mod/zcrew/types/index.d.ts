@@ -10,6 +10,8 @@ export type Live = {
   command?: { text: string; state: 'running' | 'ok' | 'fail' }
   /** When the worker last acted, epoch ms. */
   lastAt?: number
+  /** The worker's context size at its last step, in tokens (`last_context_tokens`); missing before its first step. */
+  context?: number
   /** Whole-session totals (never limited by --last). */
   files: number
   commands: number

@@ -1,6 +1,6 @@
 {
   "name": "zcrew",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "author": { "name": "b9b4ymiN" },
   "description": "Watches ZCode and Codex worker runs for Claude Code: waits so the model does not, shows progress beside the prompt, runs zcrew gate and wakes Claude when work is ready to review.",
   "types": "./types/index.d.ts",
@@ -23,6 +23,12 @@
       "title": "Show Claude usage",
       "description": "Keep the status line showing context fill and the 5-hour / weekly rate-limit windows, even with no runs active.",
       "default": true
+    },
+    "contextWindow": {
+      "type": "number",
+      "title": "Worker context window (tokens)",
+      "description": "Size of a worker's context window, for the gauge in the pane. GLM-5.3 is 500000 in ZCode's zcode-builtin.json; the warning comes at 85%.",
+      "default": 500000
     },
     "python": {
       "type": "string",
