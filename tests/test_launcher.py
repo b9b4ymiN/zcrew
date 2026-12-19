@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import tempfile
 import unittest
@@ -194,6 +195,37 @@ class BuildEnvTests(unittest.TestCase):
             )
             self.assertEqual(Path(env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"]), builtin)
             self.assertEqual(Path(env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"]), v2 / "provider_config.json")
+
+    def _tables(self, tmp: str, shipped: object, downloaded: dict[str, object]) -> Path:
+        install, builtin = self._install_with_builtin(tmp)
+        builtin.write_text(json.dumps(shipped), encoding="utf-8")
+        for version, table in downloaded.items():
+            path = Path(tmp) / "v2" / "runtime" / "provider" / "windows-x86_64" / version / "endpoint-a" / "zcode-builtin.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(table if isinstance(table, str) else json.dumps(table), encoding="utf-8")
+        env = launcher.build_env(
+            {}, install / "resources" / "glm" / "zcode.cjs", install / "ZCode.exe", zcode_v2_dir=Path(tmp) / "v2"
+        )
+        return Path(env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"])
+
+    def test_newest_downloaded_provider_table_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            used = self._tables(tmp, {"schemaVersion": 1, "revision": 31, "config": {}}, {
+                "3.14.0": {"schemaVersion": 1, "revision": 30, "config": {}},
+                "3.15.1": {"schemaVersion": 1, "revision": 52, "config": {}},
+            })
+            self.assertEqual(used.parent.parent.name, "3.15.1")
+
+    def test_shipped_provider_table_stays_when_downloads_are_not_better(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            used = self._tables(tmp, {"schemaVersion": 1, "revision": 31, "config": {}}, {
+                "older": {"schemaVersion": 1, "revision": 30, "config": {}},
+                "same": {"schemaVersion": 1, "revision": 31, "config": {}},
+                "other-schema": {"schemaVersion": 2, "revision": 99, "config": {}},
+                "half-written": '{"schemaVersion": 1, "revision": 99, "con',
+                "no-config": {"schemaVersion": 1, "revision": 99},
+            })
+            self.assertIn("resources", used.parts)
 
     def test_concurrency_env_override_wins(self) -> None:
         env = launcher.build_env({"AGENT_MCP_MAX_CONCURRENCY": "2"}, self.bundle, self.runtime)
