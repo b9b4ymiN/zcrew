@@ -2,7 +2,7 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
-## Unreleased (0.17.0)
+## 0.17.0 — 2026-12-20
 
 Contract v2 (from the THPForge RULES.md standard: close work from what was promised, never from what was done), and the Claude Code mod (0.8.0) redrawn as a sci-fi HUD with a contract viewer.
 
@@ -20,7 +20,7 @@ Contract v2 (from the THPForge RULES.md standard: close work from what was promi
 - **Old (v1) contracts are refused at agent-start by default.** Set `"contractLint": "warn"` in `.claude/zcode-commander.json` or `~/.zcode-commander/config.json` to keep v1 contracts running while you move to v2.
 - The status line text changed shape (`◆ 42% ctx   ◆ 23% 5h` became `◢ 5H 23% ▰▰▱▱▱▱▱▱▱▱ │ … │ CTX 42%`).
 
-Not yet seen in a running Claude Code app: the HUD pane, the viewer pane and its buttons are checked by the mod's model tests only (`claude plugin test mod/zcrew` was not run on this change), and whether a plugin pane takes arrow keys is unknown, so the rounds are buttons.
+Not yet seen in a running Claude Code app: the HUD pane, the viewer pane and its buttons are checked by the mod's model tests only (`claude plugin test mod/zcrew` was not run on this change), and whether a plugin pane takes arrow keys is unknown, so the rounds are buttons. Update with `zcrew update`, then `/plugin marketplace update zcrew` and `/plugin update zcrew@zcrew`.
 
 ## 0.16.0 — 2026-12-19
 
