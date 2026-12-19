@@ -2,6 +2,17 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
+## 0.16.0 — 2026-12-19
+
+The Claude Code mod (0.7.0) shows how full each worker's context is.
+
+### Added
+
+- **Per-worker context gauge.** The pane gets a `◧ context ▰▰▰▰▱ 85% · 170k` row per worker, colored green, yellow or red; the band flags the hottest active worker with `⚠ ctx NN%` from 85%; a toast fires once per worker when it crosses 85%. The data is `last_context_tokens`, which `zcrew show --json` already prints, so no extra process runs.
+- New mod option `contextWindow` (tokens, default 500000: GLM-5.3 in ZCode's `zcode-builtin.json`). With no usable window the gauge shows the token count only, never a guessed percent. Set it to 150000 to follow COMMANDER.md's "start a fresh thread past ~150k" rule instead of the model's real window.
+
+Not yet seen in a running Claude Code app with a live worker: checked by the mod's tests and a real `zcrew show` payload only. Update the mod with `/plugin marketplace update zcrew`, then `/plugin update zcrew@zcrew`.
+
 ## 0.15.1 — 2026-11-24
 
 ### Fixed
