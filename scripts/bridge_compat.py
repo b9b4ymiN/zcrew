@@ -743,8 +743,11 @@ def patch_backend_manager(cls: Any) -> None:
 # is known), so ``zcrew gate`` (a separate process) can read what the bridge saw.
 
 TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "timed_out", "closed"})
-RUN_HOOKS_DEFAULTS = {"wrapUpSeconds": 1200, "gateMode": "warn"}
+RUN_HOOKS_DEFAULTS = {"wrapUpSeconds": 1200, "gateMode": "warn", "contractLint": "block"}
 GATE_MODES = ("off", "warn")
+# contract v2 lint at agent-start: off, warn (hint only) or block (the run is refused)
+LINT_MODES = ("off", "warn", "block")
+SETTING_CHOICES = {"gateMode": GATE_MODES, "contractLint": LINT_MODES}
 WRAP_UP_MARK = "[zcrew:wrap-up]"
 WRAP_UP_MIN_SECONDS = 60
 TIMEBOX_UNITS = {"s": 1, "m": 60, "h": 3600}
@@ -752,8 +755,30 @@ WRAP_UP_GRACE_SECONDS = 120  # the report needs time before the hard timeout
 WRAP_UP_POLL_SECONDS = 10.0
 BRIDGE_TIMEOUT_ENVS = ("AGENT_MCP_TIMEOUT", "ZCODE_MCP_TIMEOUT")
 BRIDGE_TIMEOUT_DEFAULT = 900
-SECTION_NAMES = ("OBJECTIVE", "CONTEXT", "SCOPE", "DO NOT", "ACCEPTANCE CRITERIA", "VERIFY", "REPORT")
+# Longer names first: the regex alternation takes the first that matches.
+SECTION_NAMES = ("OBJECTIVE", "CONTEXT", "PROMISES", "PROMISE", "CHANGE TYPE", "TYPE", "SCOPE", "DO NOT",
+                 "ACCEPTANCE CRITERIA", "VERIFY", "REPORT")
+SECTION_ALIASES = {"PROMISES": "PROMISE", "CHANGE TYPE": "TYPE"}
 REQUIRED_SECTIONS = ("OBJECTIVE", "SCOPE", "DO NOT", "ACCEPTANCE CRITERIA", "VERIFY")
+# Contract v2 (RULES.md: close from what was promised): every contract names its promise
+# and change type, and every acceptance criterion names its proof.
+REQUIRED_SECTIONS_V2 = ("OBJECTIVE", "PROMISE", "TYPE", "SCOPE", "DO NOT", "ACCEPTANCE CRITERIA", "VERIFY")
+CHANGE_TYPES = ("feature", "bug", "refactor", "perf", "storage", "docs", "config", "test", "chore")
+# evidence each change type must name somewhere in its acceptance criteria (RULES.md DoD 2)
+TYPE_EVIDENCE = {
+    "bug": (re.compile(r"repro|reproduc|fails? before|before (the )?fix|failing test", re.IGNORECASE),
+            "a bug fix needs a repro: a check that fails before the fix and passes after"),
+    "feature": (re.compile(r"unchanged|still|must not change|does not change|regression|existing", re.IGNORECASE),
+                "a feature needs the behaviour shown plus what must not change, unchanged"),
+    "refactor": (re.compile(r"pin|identical|unchanged|same output|byte-for-byte", re.IGNORECASE),
+                 "a refactor needs the output pinned before and proven identical after"),
+    "perf": (re.compile(r"before.*after|baseline|runs?\b.*range|p\d\d", re.IGNORECASE),
+             "a perf change needs before/after numbers with run count and range"),
+    "storage": (re.compile(r"read[- ]?back|reads? (it |the value )?back|round[- ]?trip", re.IGNORECASE),
+                "a storage change needs the value read back"),
+}
+MAX_CORRECTIONS_PER_THREAD = 2  # COMMANDER.md: past 2 correction rounds, start a new thread
+PROMPT_MAX_CHARS = 64_000  # one stored prompt; longer ones are cut and marked truncated
 # a heading on its own line, or ``NAME: text`` with the first item inline; a note in
 # parentheses after the name ("SCOPE (may change)") is allowed and dropped
 _SECTION_RE = re.compile(
@@ -809,7 +834,7 @@ def effective_setting(cwd: str | None, key: str, env: Mapping[str, str]) -> Any:
         value = (_read_json(path) or {}).get(key)
         if isinstance(default, int) and isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             return value
-        if isinstance(default, str) and value in GATE_MODES:
+        if isinstance(default, str) and value in SETTING_CHOICES.get(key, ()):
             return value
     return default
 
@@ -899,9 +924,9 @@ def parse_contract(prompt: str) -> dict:
         if not head:
             miss = _NEAR_MISS_RE.match(line)
             if miss:
-                near.setdefault(miss.group(1), line.strip())
+                near.setdefault(SECTION_ALIASES.get(miss.group(1), miss.group(1)), line.strip())
         if head:
-            current = head.group(1)
+            current = SECTION_ALIASES.get(head.group(1), head.group(1))
             sections.setdefault(current, [])
             if head.group(2):
                 sections[current].append(head.group(2))
@@ -926,7 +951,154 @@ def parse_contract(prompt: str) -> dict:
         "do_not": pathlike(ticked("DO NOT")),
         "verify": [c for c in verify_items if is_verify_command(c)],
         "verify_skipped": [c for c in verify_items if not is_verify_command(c)],
+        "version": 2 if sections.get("PROMISE") else 1,
+        "promise": list(sections.get("PROMISE") or []),
+        "type": change_type(sections.get("TYPE") or []),
+        "acceptance": parse_acceptance(sections.get("ACCEPTANCE CRITERIA") or []),
     }
+
+
+# --- contract v2: acceptance criteria with proof, and the lint ---------------------
+#
+# An acceptance criterion names how it is proven after ``proof:``:
+#   1. B cannot rename A's file - proof: test ws_rename_denied
+#   2. The app restarts and the file is still there - proof: `python -m unittest -k restart`
+#   3. No test removed or skipped - proof: gate tests
+#   4. The dashboard shows the new total - proof: read back on /api/sessions
+# ``test NAME`` is a test that must exist in the code and pass in VERIFY's output, a
+# `backticked` command is run by zcrew gate, ``gate CHECK`` takes that gate check's
+# result, and anything else is evidence the reviewer judges.
+
+_PROOF_SPLIT_RE = re.compile(r"\s*(?:[-\u2013\u2014|]|->|\u2192)?\s*\bproof\s*:\s*", re.IGNORECASE)
+# One proof token at a time, left to right: ``test `NAME` ``, `` `test NAME` ``, any other
+# `` `command` ``, or a bare ``test NAME`` whose NAME looks like a test id
+# (``ws_rename_denied``, ``Suite.test_x``, ``tests/x.py::test_y``, ``RenameDenied``), so
+# prose such as "the test passes" names no test.
+_PROOF_TOKEN_RE = re.compile(
+    r"(?i:(?<![\w-])test)\s+`(?P<t1>[^`\n]+)`"
+    r"|`\s*(?i:test)\s+(?P<t2>[^`\n]+)`"
+    r"|`(?P<cmd>[^`\n]+)`"
+    r"|(?i:(?<![\w-])test)\s+(?P<t3>[A-Za-z_][\w.:/\[\]-]*)")
+_TEST_ID_RE = re.compile(r"[_.:/\d]|[a-z][A-Z]")
+
+
+def proof_items(proof: str) -> tuple[list[str], list[str]]:
+    """(test names, commands to run) named in one proof."""
+    tests: list[str] = []
+    commands: list[str] = []
+    for m in _PROOF_TOKEN_RE.finditer(proof or ""):
+        name = (m.group("t1") or m.group("t2") or "").strip()
+        bare = (m.group("t3") or "").rstrip(".,;")
+        if name:
+            tests.append(name)
+        elif bare and _TEST_ID_RE.search(bare):
+            tests.append(bare)
+        elif m.group("cmd") and is_verify_command(m.group("cmd").strip()):
+            commands.append(m.group("cmd").strip())
+    return list(dict.fromkeys(tests)), list(dict.fromkeys(commands))
+_PROOF_GATE_RE = re.compile(r"(?<![\w-])gate\s+(scope|do-not|tests|verify|history)\b", re.IGNORECASE)
+_PROMISE_NONE_RE = re.compile(r"^none\b\s*(?:[-:\u2013\u2014(]\s*)?(.*)$", re.IGNORECASE)
+
+
+def change_type(items: list[str]) -> str | None:
+    """The contract's TYPE as one lower-case word, or None when absent."""
+    text = " ".join(items).strip().strip("`*").lower()
+    word = re.split(r"[\s,;(]", text, maxsplit=1)[0] if text else ""
+    return word or None
+
+
+def parse_acceptance(items: list[str]) -> list[dict]:
+    """Each acceptance criterion with its proof split out.
+
+    ``n`` is its 1-based position, ``proof`` the text after ``proof:`` ("" when
+    none), ``tests`` the named tests, ``commands`` the backticked commands to run,
+    ``gate`` the gate checks it leans on. A criterion with a proof but none of those
+    is ``judgment`` evidence."""
+    out: list[dict] = []
+    for n, item in enumerate(items, 1):
+        parts = _PROOF_SPLIT_RE.split(item, maxsplit=1)
+        text = parts[0].strip()
+        proof = parts[1].strip() if len(parts) > 1 else ""
+        tests, commands = proof_items(proof)
+        gates = sorted({m.group(1).lower() for m in _PROOF_GATE_RE.finditer(proof)})
+        kind = "none" if not proof else ("machine" if tests or commands or gates else "judgment")
+        out.append({"n": n, "text": text, "proof": proof, "tests": tests, "commands": commands,
+                    "gate": gates, "kind": kind})
+    return out
+
+
+def is_correction(prompt: str) -> bool:
+    """A correction round on an existing thread ("REVIEW RESULT: FAIL ...")."""
+    return bool(re.match(r"\s*REVIEW RESULT\b", prompt or "", re.IGNORECASE))
+
+
+def lint_contract(prompt: str, *, corrections_so_far: int | None = None,
+                  max_corrections: int = MAX_CORRECTIONS_PER_THREAD) -> dict:
+    """Contract v2 check before a worker gets the contract (``zcrew lint``, agent-start).
+
+    Returns ``ok``, ``errors`` (the contract is not sent while any stand),
+    ``warnings``, ``kind`` (``contract`` or ``correction``) and the parsed
+    ``contract``. A correction only checks the round budget: past
+    ``max_corrections`` the thread must be replaced by a new one with a full contract.
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    if is_correction(prompt):
+        if corrections_so_far is not None and corrections_so_far >= max_corrections:
+            errors.append(
+                "this would be correction %d on one thread; after %d, start a new thread with a full "
+                "contract that includes what you learned" % (corrections_so_far + 1, max_corrections))
+        return {"ok": not errors, "errors": errors, "warnings": warnings, "kind": "correction", "contract": None}
+    contract = parse_contract(prompt)
+    sections = contract["sections"]
+    for name in REQUIRED_SECTIONS_V2:
+        if not sections.get(name):
+            hint = contract["near_misses"].get(name)
+            errors.append("missing %s%s" % (name, ' (heading not recognised: "%s")' % hint if hint else ""))
+    promise = contract["promise"]
+    if promise:
+        none = _PROMISE_NONE_RE.match(" ".join(promise).strip())
+        if none and len(none.group(1).strip()) < 3:
+            errors.append("PROMISE is none without a reason: write \"none - <why this task serves no promise>\"")
+    kind = contract["type"]
+    if sections.get("TYPE") and kind not in CHANGE_TYPES:
+        errors.append("TYPE %r is not one of: %s" % (kind, ", ".join(CHANGE_TYPES)))
+    criteria = contract["acceptance"]
+    for ac in criteria:
+        if ac["kind"] == "none":
+            errors.append("acceptance criterion %d has no proof: end it with \"- proof: test <name>\", "
+                          "a `command`, \"gate <check>\" or the value to read back" % ac["n"])
+        elif ac["kind"] == "judgment":
+            warnings.append("acceptance criterion %d is proven by judgment only (%s); the reviewer decides it"
+                            % (ac["n"], ac["proof"][:60]))
+    if kind in TYPE_EVIDENCE and criteria:
+        pattern, need = TYPE_EVIDENCE[kind]
+        if not any(pattern.search(ac["text"] + " " + ac["proof"]) for ac in criteria):
+            errors.append("TYPE %s: %s (no acceptance criterion says so)" % (kind, need))
+    if sections.get("SCOPE") and not contract["scope"]:
+        errors.append("SCOPE has no `backticked` path, so zcrew gate cannot check it")
+    if sections.get("VERIFY") and not contract["verify"]:
+        errors.append("VERIFY has no `backticked` command, so zcrew gate cannot run it")
+    if contract["verify_skipped"]:
+        warnings.append(verify_skipped_note(contract["verify_skipped"]))
+    return {"ok": not errors, "errors": errors, "warnings": warnings, "kind": "contract", "contract": contract}
+
+
+def lint_summary(report: Mapping[str, Any]) -> str:
+    """One paragraph for the commander: why the contract was not sent."""
+    return "contract v2 check failed (zcrew lint): " + "; ".join(report.get("errors") or [])
+
+
+def prompt_entry(round_number: int, run_id: Any, text: str, now_ms: int) -> dict:
+    """One stored prompt for the contract viewer: the commander's text as sent, cut at
+    PROMPT_MAX_CHARS."""
+    body = text or ""
+    entry = {"round": round_number, "runId": run_id, "at": now_ms,
+             "kind": "correction" if round_number > 1 else "contract",
+             "text": body[:PROMPT_MAX_CHARS]}
+    if len(body) > PROMPT_MAX_CHARS:
+        entry["truncated"] = True
+    return entry
 
 
 def _git(cwd: str, *args: str) -> str | None:
@@ -999,10 +1171,14 @@ def note_snapshot(result: Any, env: Mapping[str, str]) -> None:
 
 
 def record_start(args: Mapping[str, Any], result: Any, env: Mapping[str, str], warnings: list[str],
-                 timebox: Timebox | None = None) -> None:
+                 timebox: Timebox | None = None, sent_prompt: str | None = None) -> None:
+    """Write or extend the thread's gate record. ``sent_prompt`` is the commander's text
+    as it wrote it (before the time-box sentence); every round's text is kept in
+    ``prompts`` for ``zcrew contract`` and the mod's contract viewer."""
     if not is_run_snapshot(result):
         return
     run_id, thread_id = result["runId"], args.get("threadId")
+    text = sent_prompt if sent_prompt is not None else str(args.get("prompt") or "")
     if thread_id:  # a correction: same record, next round; unknown threads predate gate records
         existing = find_record(env, thread_id=thread_id)
         if existing:
@@ -1010,6 +1186,7 @@ def record_start(args: Mapping[str, Any], result: Any, env: Mapping[str, str], w
             data["rounds"] = int(data.get("rounds", 1)) + 1
             data.setdefault("runIds", []).append(run_id)
             data["roundStartedAt"] = int(time.time() * 1000)
+            data.setdefault("prompts", []).append(prompt_entry(data["rounds"], run_id, text, data["roundStartedAt"]))
             if timebox:
                 data["timebox"] = {"seconds": timebox.seconds, "source": timebox.source}
             save_record(path, data)
@@ -1023,6 +1200,7 @@ def record_start(args: Mapping[str, Any], result: Any, env: Mapping[str, str], w
         "startedAt": now, "roundStartedAt": now, "rounds": 1, "base": snap["base"], "dirty": snap["dirty"],
         "contract": contract, "verdicts": [], "mode": "warn",
         "timebox": {"seconds": timebox.seconds, "source": timebox.source} if timebox else None,
+        "prompts": [prompt_entry(1, run_id, text, now)],
     })
     if contract["missing"]:
         text = "contract is missing: %s (zcrew gate cannot check what it cannot read)" % ", ".join(contract["missing"])
@@ -1113,6 +1291,46 @@ def watch_for_wrap_up(
     return False
 
 
+class ContractRefused(RuntimeError):
+    """agent-start refused by the contract lint; carries the upstream error's fields
+    (``message``, ``code``, ``data``) so the bridge reports it as a tool error."""
+
+    def __init__(self, message: str, data: dict | None = None) -> None:
+        super().__init__(message)
+        self.message, self.code, self.data = message, "contract_lint", data or {}
+
+
+def refusal_error(message: str, data: dict) -> Exception:
+    """The upstream ControlPlaneError when the bridge is loaded (shown to the commander as
+    ``[agent-error:contract_lint] ...``), else ContractRefused."""
+    try:
+        import control_plane  # type: ignore[import-not-found]
+
+        return control_plane.ControlPlaneError(message, code="contract_lint", data=data)
+    except Exception:  # noqa: BLE001
+        return ContractRefused(message, data)
+
+
+def corrections_on(env: Mapping[str, str], thread_id: Any) -> int | None:
+    """Correction rounds already sent on a thread, from its gate record (None: unknown thread)."""
+    found = find_record(env, thread_id=str(thread_id)) if thread_id else None
+    return max(0, int(found[1].get("rounds", 1)) - 1) if found else None
+
+
+def check_start(args: Mapping[str, Any], env: Mapping[str, str], mode: str) -> dict | None:
+    """The contract lint for one agent-start: None when off or the prompt is not text,
+    else the lint report. A new thread's prompt gets the full v2 check; a message on
+    an existing thread only the correction budget."""
+    prompt = args.get("prompt")
+    if mode == "off" or not isinstance(prompt, str):
+        return None
+    if args.get("threadId"):
+        if not is_correction(prompt):
+            return None  # a follow-up that is not a correction: nothing to check
+        return lint_contract(prompt, corrections_so_far=corrections_on(env, args.get("threadId")))
+    return lint_contract(prompt)
+
+
 def patch_run_hooks(cls: Any, env: Mapping[str, str]) -> None:
     """Wrap BackendManager.start / close_run (see the module docstring). Idempotent;
     every hook is best effort and never changes what the run itself does, apart
@@ -1127,6 +1345,18 @@ def patch_run_hooks(cls: Any, env: Mapping[str, str]) -> None:
         args = dict(args or {})
         cwd = args.get("cwd")
         mode = effective_setting(cwd, "gateMode", env)
+        lint_mode = effective_setting(cwd, "contractLint", env)
+        sent = args.get("prompt") if isinstance(args.get("prompt"), str) else None
+        lint: dict | None = None
+        try:
+            lint = check_start(args, env, lint_mode)
+        except Exception:  # noqa: BLE001 - a broken lint never blocks work
+            lint = None
+        if lint is not None and not lint["ok"] and lint_mode == "block":
+            raise refusal_error(
+                lint_summary(lint) + ". Fix the contract and start again (check it first with: zcrew lint FILE); "
+                "contractLint \"warn\" in .claude/zcode-commander.json only reports.",
+                {"errors": lint["errors"], "warnings": lint["warnings"]})
         timebox: Timebox | None = None
         delay = None
         try:
@@ -1141,15 +1371,18 @@ def patch_run_hooks(cls: Any, env: Mapping[str, str]) -> None:
         warnings: list[str] = []
         try:
             if mode != "off":
-                record_start(args, result, env, warnings, timebox)
+                record_start(args, result, env, warnings, timebox, sent_prompt=sent)
         except Exception:  # noqa: BLE001
             pass
+        if lint is not None:
+            warnings += (["contract v2: " + e for e in lint["errors"]] if not lint["ok"] else []) \
+                + ["contract v2: " + w for w in lint["warnings"]]
         if is_run_snapshot(result):
             if delay:
                 threading.Thread(
                     target=watch_for_wrap_up, args=(self, result["runId"], delay), daemon=True,
                 ).start()
-            if isinstance(result, dict) and (mode != "off" or timebox):
+            if isinstance(result, dict) and (mode != "off" or timebox or warnings):
                 hint: dict[str, Any] = {}
                 if mode != "off":
                     hint["verify"] = "before accepting, run: zcrew gate %s" % result["runId"]

@@ -11,6 +11,8 @@
     zcrew show   SESSION [--json] [--last N]
     zcrew stats  [DIR] [--days N] [--limit N] [--all] [--json]
     zcrew gate   [RUN|THREAD] [--self] [--no-verify] [--no-queue] [--accept NOTE | --reject NOTE] [--override REASON] [--json]
+    zcrew lint   [FILE|-] [--run RUN|THREAD] [--json]
+    zcrew contract [RUN|THREAD] [--round N] [--json]
     zcrew watch  [DIR] [--all] [--interval SECONDS] [--since MINUTES]
     zcrew dashboard [DIR] [--all] [--port N] [--no-open]
     zcrew update  [--commander auto|claude|codex|both]
@@ -537,6 +539,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reject", nargs="?", const="", default=None, metavar="NOTE", help="record: you rejected this run")
     p.add_argument("--override", default=None, metavar="REASON", help="accept although the mechanical check failed")
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p = sub.add_parser("lint", help="contract v2 check: PROMISE, TYPE, a proof per acceptance criterion (before agent-start)")
+    p.add_argument("file", nargs="?", default=None, metavar="FILE", help="contract file; - or nothing reads stdin")
+    p.add_argument("--run", default=None, metavar="RUN|THREAD",
+                   help="for a correction: count the rounds already sent on this run's thread")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p = sub.add_parser("contract", help="what was sent to a worker, round by round, with each criterion's verdict")
+    p.add_argument("ident", nargs="?", default=None, metavar="RUN|THREAD",
+                   help="run id or thread id (prefix ok); default: newest run recorded for this folder")
+    p.add_argument("--round", type=int, default=None, metavar="N", help="show round N's prompt (default: the latest)")
+    p.add_argument("--json", action="store_true", help="machine-readable output (pure ASCII)")
     p = sub.add_parser(
         "cx", help="dispatch worker contracts to the Codex CLI (run/fix/audit/gate/status)",
         description=(
@@ -618,6 +630,10 @@ def main(
         return int(_load_sibling("activity_cli").run(args, env=env))
     if args.command == "gate":
         return int(_load_sibling("gate").run(args, env=env))
+    if args.command == "lint":
+        return int(_load_sibling("lint").run(args, env=env))
+    if args.command == "contract":
+        return int(_load_sibling("contract_view").run(args, env=env))
     if args.command == "cx":
         return int(_load_sibling("cx").main(args.rest, env=env))
     if args.command == "ag":

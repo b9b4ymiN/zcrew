@@ -33,7 +33,7 @@ cx = _load("cx")
 SESSION = "12345678-1234-1234-1234-123456789abc"
 NODE = r"C:\Program Files\nodejs\node.exe"
 KEYS = {"runIds", "threadId", "cwd", "startedAt", "roundStartedAt", "rounds",
-        "base", "dirty", "contract", "verdicts", "mode", "codex", "worker"}
+        "base", "dirty", "contract", "verdicts", "mode", "codex", "worker", "prompts"}
 JSON_RUN_KEYS = {"runId", "worker", "threadId", "jobId", "cwd", "title", "status",
                  "startedAt", "roundStartedAt", "endedAt", "round", "report",
                  "verdict", "warning"}
@@ -66,6 +66,9 @@ class CxFixture(unittest.TestCase):
                         / "scripts/codex-companion.mjs")
         self.runtime.parent.mkdir(parents=True)
         self.runtime.write_text("", encoding="utf-8")
+        # these pin the v1 contract flow; the contract v2 lint is tested in CxContractV2Tests
+        (self.home / ".zcode-commander").mkdir(parents=True, exist_ok=True)
+        (self.home / ".zcode-commander" / "config.json").write_text('{"contractLint": "off"}', encoding="utf-8")
         # CLAUDE_PLUGIN_DATA / CODEX_COMPANION_SESSION_ID are set by a Claude Code
         # host; the companion must never see them (shared job store).
         self.env = {
@@ -884,3 +887,65 @@ class PipeEncodingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+V2_CONTRACT = """OBJECTIVE
+ทดสอบ contract v2
+
+PROMISE
+- none - internal tooling test
+
+TYPE: chore
+
+SCOPE
+- `tools/cx.py`
+
+DO NOT
+- `package.json`
+
+ACCEPTANCE CRITERIA
+1. The tool runs - proof: `git status`
+
+VERIFY
+- `git status`
+"""
+
+
+class CxContractV2Tests(CxFixture):
+    """contractLint block (set for the project, over the fixture's user-level off)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.repo / ".claude").mkdir()
+        (self.repo / ".claude" / "zcode-commander.json").write_text('{"contractLint": "block"}', encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "config")
+
+    def test_a_v1_contract_is_refused_before_dispatch(self) -> None:
+        code, _out, err = self.invoke(["run", str(self.prompt), "--write"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("contract v2 check failed", err)
+        self.assertIn("missing PROMISE", err)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.records(), [])
+
+    def test_a_v2_contract_runs_and_keeps_its_prompt(self) -> None:
+        self.prompt.write_text(V2_CONTRACT, encoding="utf-8")
+        code, _out, _err = self.invoke(["run", str(self.prompt), "--write"])
+        self.assertEqual(code, 0)
+        [(_path, data)] = self.records()
+        self.assertEqual([(p["round"], p["kind"], p["text"]) for p in data["prompts"]], [(1, "contract", V2_CONTRACT)])
+
+    def test_a_third_correction_is_refused(self) -> None:
+        gate_dir = Path(self.env["ZCODE_COMMANDER_STATE"]) / "gate"
+        gate_dir.mkdir(parents=True)
+        record = {"runIds": ["codex_1", "codex_1.r2", "codex_1.r3"], "threadId": SESSION, "cwd": str(self.repo.resolve()),
+                  "startedAt": 1, "roundStartedAt": 1, "rounds": 3, "verdicts": [], "worker": "codex",
+                  "codex": {"sessionId": SESSION, "write": True, "reportPaths": [], "contractText": V2_CONTRACT}}
+        (gate_dir / "codex_1.json").write_text(json.dumps(record), encoding="utf-8")
+        fix = self.repo / "fix.md"
+        fix.write_text("REVIEW RESULT: FAIL\n- again", encoding="utf-8")
+        code, _out, err = self.invoke(["fix", "codex_1", str(fix)])
+        self.assertNotEqual(code, 0)
+        self.assertIn("correction 3 on one thread", err)
+        self.assertEqual(self.calls, [])

@@ -396,7 +396,11 @@ def check_verify(
     commands: list[str], cwd: str, log_dir: Path, tag: str, timeout: int,
     run: Runner = subprocess.run,
     bash_finder: Callable[[], str | None] | None = None,
+    outputs: dict[str, tuple[int | None, str]] | None = None,
+    name: str = "verify",
 ) -> list[dict[str, Any]]:
+    """Run each command; ``outputs`` (when given) collects command -> (exit code or None
+    for a timeout, full output) for the acceptance-criteria verdicts."""
     if not commands:
         return [check("verify", "SKIP", "no `backticked` command in VERIFY")]
     compat = _compat()
@@ -410,7 +414,7 @@ def check_verify(
     log_dir.mkdir(parents=True, exist_ok=True)
     out: list[dict[str, Any]] = []
     for n, command in enumerate(commands, 1):
-        log = log_dir / f"{tag}-verify{n}.log"
+        log = log_dir / f"{tag}-{name}{n}.log"
         started = time.monotonic()
         argv: list[str] | str = command
         shell = True
@@ -436,18 +440,20 @@ def check_verify(
             log.write_text(text, encoding="utf-8")
         except OSError:
             pass
+        if outputs is not None:
+            outputs[command] = (code, text)
         took = f"{time.monotonic() - started:.0f}s"
         note = " (via bash)" if via_bash else ""
         if code == 0:
-            out.append(check("verify", "PASS", f"{command} -> exit 0 ({took}){note}"))
+            out.append(check(name, "PASS", f"{command} -> exit 0 ({took}){note}"))
         else:
             lines = failing_lines(text)
             if missing_bash:
                 lines = lines + [POSIX_HINT]
             if code is None:
-                out.append(check("verify", "FAIL", f"{command} -> timed out after {timeout}s (log: {log}){note}", lines))
+                out.append(check(name, "FAIL", f"{command} -> timed out after {timeout}s (log: {log}){note}", lines))
             else:
-                out.append(check("verify", "FAIL", f"{command} -> exit {code} ({took}, log: {log}){note}", lines))
+                out.append(check(name, "FAIL", f"{command} -> exit {code} ({took}, log: {log}){note}", lines))
     return out
 
 
@@ -524,15 +530,140 @@ def worker_verify_notes(
     return ["the worker's session does not show these VERIFY commands being run: " + ", ".join(missing)]
 
 
-def draft_correction(checks: list[dict[str, Any]], rnd: int, budget: int) -> str:
+def draft_correction(checks: list[dict[str, Any]], rnd: int, budget: int,
+                     acceptance: list[dict[str, Any]] | None = None) -> str:
     lines = [f"REVIEW RESULT: FAIL (correction round {rnd} of {budget})"]
     for item in checks:
-        if item["status"] not in ("FAIL", "WARN") or item["name"] == "history":  # history: not the worker's to fix
-            continue
+        if item["status"] not in ("FAIL", "WARN") or item["name"] in ("history", "acceptance"):
+            continue  # history: not the worker's to fix; acceptance: listed per criterion below
         lines.append(f"- {item['name']}: {item['detail']}")
         lines.extend(f"    {ln}" for ln in item["lines"][:4])
+    for ac in acceptance or []:
+        if ac["status"] in ("FAIL", "INCONCLUSIVE"):
+            lines.append(f"- acceptance criterion {ac['n']} {ac['status']}: {ac['text']} ({clip(ac['detail'], 140)})")
     lines.append("Scope unchanged. Fix only these.")
     return "\n".join(lines)
+
+
+# --- acceptance criteria: one verdict each (contract v2) ------------------------------
+#
+# PASS / FAIL come only from something this machine ran or read; a proof that could
+# not run is INCONCLUSIVE, never PASS (RULES.md DoD). Plain-text proofs, and criteria of
+# a v1 contract that name no proof, are JUDGMENT: the reviewer decides from the diff.
+
+AC_STATUSES = ("PASS", "FAIL", "INCONCLUSIVE", "JUDGMENT")
+_RESULT_FAIL_RE = re.compile(r"\b(FAIL(ED|URE)?|ERROR)\b|\u2717|\u2715", re.IGNORECASE)
+_RESULT_PASS_RE = re.compile(r"\.\.\.\s*ok\b|\bok\b|\bPASS(ED)?\b|\u2713|\u2714", re.IGNORECASE)
+
+
+def test_defined(cwd: str, name: str, run: Runner = subprocess.run) -> bool | None:
+    """Whether a test called ``name`` (its last part: ``Suite.test_x`` -> ``test_x``) is
+    written in the repository's files; None when git cannot tell."""
+    leaf = re.split(r"[.:/\[]+", name.strip("`"))
+    leaf = [p for p in leaf if p]
+    word = leaf[-1] if leaf else name
+    try:
+        done = run(["git", "-C", cwd, "grep", "-q", "-I", "-w", "-F", "--untracked", word], capture_output=True,
+                   text=True, errors="replace", timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode == 0:
+        return True
+    if done.returncode == 1:
+        return False
+    return None
+
+
+def test_result(name: str, outputs: Mapping[str, tuple[int | None, str]]) -> tuple[str, str]:
+    """A named test's verdict from the VERIFY outputs: the lines that name it say
+    whether it passed or failed; a test no output names is INCONCLUSIVE."""
+    leaf = [p for p in re.split(r"[.:/\[]+", name) if p]
+    word = leaf[-1] if leaf else name
+    pattern = re.compile(r"(?<![\w])%s(?![\w])" % re.escape(word))
+    seen_pass = seen_fail = False
+    for command, (code, text) in outputs.items():
+        for line in text.splitlines():
+            if not pattern.search(line):
+                continue
+            if _RESULT_FAIL_RE.search(line):
+                seen_fail = True
+            elif _RESULT_PASS_RE.search(line) or code == 0:
+                seen_pass = True
+    if seen_fail:
+        return "FAIL", f"test {name} failed in VERIFY output"
+    if seen_pass:
+        return "PASS", f"test {name} passed in VERIFY output"
+    return "INCONCLUSIVE", (f"test {name} is in the code, but no VERIFY output names it "
+                            "(run the suite verbosely, e.g. unittest -v / pytest -v / cargo test)")
+
+
+def evaluate_acceptance(
+    criteria: list[dict[str, Any]], checks: list[dict[str, Any]], outputs: dict[str, tuple[int | None, str]],
+    *, cwd: str, verify: bool, version: int, run: Runner = subprocess.run,
+    run_commands: Callable[[list[str]], None] | None = None,
+) -> list[dict[str, Any]]:
+    """One verdict per acceptance criterion (see AC_STATUSES). ``run_commands`` runs
+    the proof commands VERIFY did not already run, filling ``outputs``."""
+    extra = [c for ac in criteria for c in ac.get("commands") or [] if c not in outputs]
+    if verify and extra and run_commands is not None:
+        run_commands(list(dict.fromkeys(extra)))
+    by_name = {}
+    for item in checks:
+        by_name.setdefault(item["name"], []).append(item["status"])
+    out: list[dict[str, Any]] = []
+    for ac in criteria:
+        verdicts: list[tuple[str, str]] = []
+        for command in ac.get("commands") or []:
+            if not verify:
+                verdicts.append(("INCONCLUSIVE", f"{command} not run (--no-verify)"))
+            elif command not in outputs:
+                verdicts.append(("INCONCLUSIVE", f"{command} could not be run"))
+            else:
+                code, _text = outputs[command]
+                if code == 0:
+                    verdicts.append(("PASS", f"{command} -> exit 0"))
+                elif code is None or code == 127:
+                    verdicts.append(("INCONCLUSIVE", f"{command} -> {'timed out' if code is None else 'not found (exit 127)'}"))
+                else:
+                    verdicts.append(("FAIL", f"{command} -> exit {code}"))
+        for name in ac.get("tests") or []:
+            defined = test_defined(cwd, name, run)
+            if defined is False:
+                verdicts.append(("FAIL", f"test {name} is not in the code"))
+            elif not verify:
+                verdicts.append(("INCONCLUSIVE", f"test {name} not run (--no-verify)"))
+            else:
+                verdicts.append(test_result(name, outputs))
+        for gate_check in ac.get("gate") or []:
+            states = by_name.get(gate_check) or []
+            if not states or all(st == "SKIP" for st in states):
+                verdicts.append(("INCONCLUSIVE", f"gate {gate_check} did not run"))
+            elif "FAIL" in states:
+                verdicts.append(("FAIL", f"gate {gate_check} FAIL"))
+            elif "WARN" in states:
+                verdicts.append(("JUDGMENT", f"gate {gate_check} WARN: check it was intended"))
+            else:
+                verdicts.append(("PASS", f"gate {gate_check} PASS"))
+        if not verdicts:
+            if ac.get("proof"):
+                verdicts.append(("JUDGMENT", f"proof to judge: {ac['proof']}"))
+            elif version >= 2:
+                verdicts.append(("INCONCLUSIVE", "no proof named"))
+            else:
+                verdicts.append(("JUDGMENT", "no proof named (v1 contract)"))
+        states = [v[0] for v in verdicts]
+        status = next(st for st in ("FAIL", "INCONCLUSIVE", "JUDGMENT", "PASS") if st in states)
+        out.append({"n": ac.get("n"), "text": ac.get("text", ""), "proof": ac.get("proof", ""),
+                    "status": status, "detail": "; ".join(v[1] for v in verdicts)})
+    return out
+
+
+def dod_counts(acceptance: list[dict[str, Any]]) -> dict[str, int]:
+    """How many criteria passed, failed, are inconclusive or wait for judgment."""
+    counts = {st.lower(): sum(1 for ac in acceptance if ac["status"] == st) for st in AC_STATUSES}
+    counts["total"] = len(acceptance)
+    return {"passed": counts["pass"], "failed": counts["fail"], "inconclusive": counts["inconclusive"],
+            "judgment": counts["judgment"], "total": counts["total"]}
 
 
 def build_report(
@@ -564,16 +695,40 @@ def build_report(
         checks.append(history)
     tag = (data.get("runIds") or ["run"])[-1]
     queue: dict[str, Any] = {"waited": 0.0, "held": False}
+    sections = contract.get("sections") or {}
+    # records from before contract v2 carry no parsed criteria: parse them now
+    criteria = contract.get("acceptance")
+    if not isinstance(criteria, list):
+        criteria = compat.parse_acceptance(list(sections.get("ACCEPTANCE CRITERIA") or []))
+    version = int(contract.get("version") or (2 if sections.get("PROMISE") else 1))
+    outputs: dict[str, tuple[int | None, str]] = {}
+    logs = log_dir or (Path(tempfile.gettempdir()) / "zcrew-gate")
+    proof_checks: list[dict[str, Any]] = []
+    acceptance: list[dict[str, Any]] = []
     if verify:
         lock = compat.state_dir(env) / "verify.lock"
-        with verify_queue(lock, queue_wait if commands else 0) as queue:
-            checks.extend(check_verify(commands, work_dir, log_dir or (Path(tempfile.gettempdir()) / "zcrew-gate"),
-                                       tag, timeout, run))
+        needs_queue = bool(commands) or any(ac.get("commands") for ac in criteria)
+        with verify_queue(lock, queue_wait if needs_queue else 0) as queue:
+            checks.extend(check_verify(commands, work_dir, logs, tag, timeout, run, outputs=outputs))
+            acceptance = evaluate_acceptance(
+                criteria, checks, outputs, cwd=work_dir, verify=True, version=version, run=run,
+                run_commands=lambda extra: proof_checks.extend(
+                    check_verify(extra, work_dir, logs, tag, timeout, run, outputs=outputs, name="proof")))
     else:
         checks.append(check("verify", "SKIP", "--no-verify"))
+        acceptance = evaluate_acceptance(criteria, checks, outputs, cwd=work_dir, verify=False,
+                                         version=version, run=run)
+    checks.extend(proof_checks)
+    failed_ac = [ac for ac in acceptance if ac["status"] == "FAIL"]
+    if failed_ac:
+        checks.append(check("acceptance", "FAIL", f"{len(failed_ac)} of {len(acceptance)} acceptance criteria failed",
+                            [f"AC {ac['n']}: {clip(ac['detail'], 120)}" for ac in failed_ac[:8]]))
     failed = [c for c in checks if c["status"] == "FAIL"]
-    sections = contract.get("sections") or {}
-    judgment = list(sections.get("ACCEPTANCE CRITERIA") or [])
+    raw_items = list(sections.get("ACCEPTANCE CRITERIA") or [])
+    judgment = [
+        (f"AC {ac['n']}: {ac['text']}" + (f" (proof: {ac['proof']})" if ac["proof"] else "")) if version >= 2
+        else (raw_items[ac["n"] - 1] if 0 < ac["n"] <= len(raw_items) else ac["text"])  # v1: as written
+        for ac in acceptance if ac["status"] == "JUDGMENT"]
     judgment += [i for i in sections.get("SCOPE") or [] if not re.search(r"`[^`]+`", i)]
     if dropped:
         judgment.append(compat.verify_skipped_note(dropped))
@@ -591,12 +746,16 @@ def build_report(
         "checks": checks, "judgment": judgment, "mechanical": "FAIL" if failed else "PASS",
         "contract_missing": contract.get("missing") or [], "self": self_check,
         "queue": {"waited": queue["waited"], "held": queue["held"]},
+        "contract_version": version, "acceptance": acceptance, "dod": dod_counts(acceptance),
+        # PASS / ISSUES / INCONCLUSIVE (RULES.md verdicts): a check that could not run is never PASS
+        "verdict": "ISSUES" if failed else ("INCONCLUSIVE" if any(ac["status"] == "INCONCLUSIVE" for ac in acceptance)
+                                            else "PASS"),
     }
     if failed and not self_check:
         if rnd >= budget:
             report["budget_exhausted"] = True
         else:
-            report["draft"] = draft_correction(checks, rnd + 1, budget)
+            report["draft"] = draft_correction(checks, rnd + 1, budget, acceptance)
     return report
 
 
@@ -618,9 +777,21 @@ def render(report: dict[str, Any]) -> str:
         out.append(f"note: waited {queue['waited']:.0f}s for another gate's VERIFY, {how}")
     if report["contract_missing"]:
         out.append("note: the contract has no " + ", ".join(report["contract_missing"]) + "; those parts are not checked")
-    if report["judgment"] and not report["self"]:
+    acceptance = report.get("acceptance") or []
+    if acceptance:
+        dod = report.get("dod") or {}
+        out += ["", f"DoD (ACCEPTANCE -> PROOF): {dod.get('passed', 0)}/{dod.get('total', len(acceptance))} pass"
+                    + (f", {dod['failed']} fail" if dod.get("failed") else "")
+                    + (f", {dod['inconclusive']} inconclusive" if dod.get("inconclusive") else "")
+                    + (f", {dod['judgment']} for you" if dod.get("judgment") else "")]
+        for ac in acceptance:
+            out.append(f"  [{ac['status']:<12}] {ac['n']}. {clip(ac['text'], 80)}")
+            if ac["detail"]:
+                out.append(f"                 {clip(ac['detail'], 120)}")
         out += ["", "JUDGMENT (you decide, from the diff):"] + [f"  - {clip(j, 140)}" for j in report["judgment"]]
     out += ["", f"MECHANICAL: {report['mechanical']}" + ("" if report["mechanical"] == "PASS" else "  -> do not accept")]
+    if report.get("verdict") == "INCONCLUSIVE":
+        out.append("VERDICT: INCONCLUSIVE  -> a proof could not run; that is not a pass (accept needs --override)")
     if report.get("budget_exhausted"):
         out.append("BUDGET EXHAUSTED: stop and report to the user what was tried, what fails, and what decision you need.")
     elif report.get("draft"):
@@ -629,6 +800,20 @@ def render(report: dict[str, Any]) -> str:
 
 
 # --- verdict --------------------------------------------------------------------------
+
+
+def store_last_gate(path: Path, data: dict[str, Any], report: Mapping[str, Any]) -> None:
+    """Keep the latest gate result in the record, so ``zcrew contract`` and the mod's
+    contract viewer show each criterion's verdict without running the gate again."""
+    data["lastGate"] = {
+        "at": int(time.time() * 1000), "round": report.get("round", 0), "run": report.get("run"),
+        "mechanical": report.get("mechanical"), "verdict": report.get("verdict"),
+        "dod": report.get("dod"), "acceptance": report.get("acceptance") or [],
+    }
+    try:
+        _compat().save_record(path, data)
+    except OSError:
+        pass  # the record is a convenience copy; the report itself is already out
 
 
 def record_verdict(path: Path, data: dict[str, Any], verdict: str, note: str, mechanical: str,
@@ -655,10 +840,15 @@ def run(args: Any, *, env: Mapping[str, str] | None = None, out: Any = None, run
             queue_wait=0 if getattr(args, "no_queue", False) else QUEUE_WAIT_SECONDS,
             base_override=getattr(args, "base", None),
         )
+        if not args.self_check:
+            store_last_gate(path, data, report)
         if args.accept is not None or args.reject is not None:
             verdict = "accept" if args.accept is not None else "reject"
             if verdict == "accept" and report["mechanical"] == "FAIL" and not args.override:
                 raise GateError("the mechanical check FAILED; fix it, or accept anyway with --override \"reason\"")
+            if verdict == "accept" and report.get("verdict") == "INCONCLUSIVE" and not args.override:
+                raise GateError("some acceptance criteria are INCONCLUSIVE (their proof could not run); make the proof "
+                                "runnable, or accept anyway with --override \"reason\"")
             record_verdict(path, data, verdict, (args.accept if verdict == "accept" else args.reject) or "",
                            report["mechanical"], args.override)
             report["recorded"] = verdict

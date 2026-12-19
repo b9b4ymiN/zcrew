@@ -1279,6 +1279,14 @@ class ResolveTimeboxTests(RunHookFixture):
 
 
 class PatchRunHooksTests(RunHookFixture):
+    # These pin the v1 behaviour of the hooks; the contract v2 lint has its own tests
+    # (ContractLintHookTests), so it is off here, in the user config.
+    def setUp(self) -> None:
+        super().setUp()
+        user = self.root / ".zcode-commander"
+        user.mkdir(exist_ok=True)
+        (user / "config.json").write_text(json.dumps({"contractLint": "off"}), encoding="utf-8")
+
     def start_args(self, **over: object) -> dict:
         return {"prompt": CONTRACT, "cwd": str(self.work), "timeout": 1800, **over}
 
