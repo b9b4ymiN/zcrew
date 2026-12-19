@@ -8,6 +8,7 @@ upstream bridge, and execs upstream server.py over the same stdio streams.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -119,6 +120,38 @@ def find_zcode_runtime(bundle: Path) -> Path:
     )
 
 
+def _table_version(path: Path) -> tuple[int, int] | None:
+    """(schemaVersion, revision) of a provider table; None when it is unusable."""
+    try:
+        table = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(table, dict) or not isinstance(table.get("config"), dict):
+        return None
+    schema, revision = table.get("schemaVersion"), table.get("revision")
+    return (schema, revision) if type(schema) is int and type(revision) is int else None
+
+
+def builtin_provider_table(install: Path, zcode_v2_dir: Path | None = None) -> Path:
+    """The newest provider table (models, plans) of this ZCode.
+
+    The installer ships one and ZCode Desktop downloads newer ones into its
+    runtime folder; a model released after the installer is only in the latter.
+    A download is used only with the schema of the shipped table, which is the
+    one this CLI reads.
+    """
+    shipped = install / "resources" / "config" / "provider" / "zcode-builtin.json"
+    best, version = shipped, _table_version(shipped)
+    if version is None:
+        return shipped
+    v2_dir = zcode_v2_dir if zcode_v2_dir is not None else HOME / ".zcode" / "v2"
+    for path in sorted((v2_dir / "runtime" / "provider").glob("*/*/endpoint-*/zcode-builtin.json")):
+        found = _table_version(path)
+        if found is not None and found[0] == version[0] and found[1] > version[1]:
+            best, version = path, found
+    return best
+
+
 def build_env(
     base_env: Mapping[str, str],
     bundle: Path,
@@ -142,10 +175,10 @@ def build_env(
     # CLI re-syncs the table into a version-keyed runtime copy and the account
     # snapshot pushed by bridge_compat (which hashes THIS path) is ignored.
     # Derived values override ambient ones, which go stale across app updates.
-    builtin = install / "resources" / "config" / "provider" / "zcode-builtin.json"
+    v2_dir = zcode_v2_dir if zcode_v2_dir is not None else HOME / ".zcode" / "v2"
+    builtin = builtin_provider_table(install, v2_dir)
     if builtin.is_file():
         env["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"] = str(builtin)
-        v2_dir = zcode_v2_dir if zcode_v2_dir is not None else HOME / ".zcode" / "v2"
         env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(v2_dir / "provider_config.json")
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")

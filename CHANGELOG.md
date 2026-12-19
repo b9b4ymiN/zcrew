@@ -2,6 +2,12 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
+## Unreleased
+
+### Fixed
+
+- **Models released after the ZCode installer were refused** (`Provider Registry 中不存在 Model: …/GLM-5.4`). The launcher, `zcrew config` and `zcrew doctor` always read the model table of the installer. They now read the newest one: ZCode Desktop downloads newer tables into `~/.zcode/v2/runtime/provider/`, and one with the same schema and a higher revision wins. Restart Claude Code or Codex after updating, so the bridge starts again.
+
 ## 0.17.0 — 2026-12-20
 
 Contract v2 (from the THPForge RULES.md standard: close work from what was promised, never from what was done), and the Claude Code mod (0.8.0) redrawn as a sci-fi HUD with a contract viewer.

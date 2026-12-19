@@ -209,8 +209,7 @@ def validate_config(cfg: Mapping[str, Any], table: dict | None, v2_dir: Path | N
 
 
 def builtin_table_for_bundle(bundle: Path) -> Path:
-    install = Path(bundle).parent.parent.parent
-    return install / "resources" / "config" / "provider" / "zcode-builtin.json"
+    return _load_sibling("zcode_bridge_launcher").builtin_provider_table(Path(bundle).parent.parent.parent)
 
 
 def discover_builtin_table(env: Mapping[str, str] | None = None) -> str | None:
