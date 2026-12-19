@@ -690,6 +690,7 @@ describe('HUD', () => {
     const s = [{ at: NOW, percent: 10 }, { at: NOW + 10 * MIN, percent: 12 }]
     expect(burnRate(s, NOW + 10 * MIN)).toBeCloseTo(12)
     expect(burnRate([{ at: NOW, percent: 10 }, { at: NOW + MIN, percent: 11 }], NOW + MIN)).toBeUndefined() // 1 min: too short
+    expect(burnRate([{ at: NOW, percent: 50 }, { at: NOW + 3 * MIN, percent: 51 }], NOW + 3 * MIN)).toBeUndefined() // one 1% tick is not 20%/h
     expect(burnRate([{ at: NOW, percent: 10 }], NOW)).toBeUndefined()
     expect(burnRate([{ at: NOW - 40 * MIN, percent: 1 }, { at: NOW - 35 * MIN, percent: 9 }], NOW)).toBeUndefined() // outside the window
   })

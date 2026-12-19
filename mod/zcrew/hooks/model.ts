@@ -723,7 +723,7 @@ export function boxFromConfig(texts: (string | undefined)[]): number {
 /** One reading of the 5-hour window, kept by the mod itself: the burn rate comes from these. */
 export type UsageSample = { at: number; percent: number }
 export const BURN_WINDOW_MS = 30 * 60_000 // burn rate over the last half hour
-export const BURN_MIN_SPAN_MS = 3 * 60_000 // fewer minutes than this: no rate yet
+export const BURN_MIN_SPAN_MS = 10 * 60_000 // fewer minutes than this: no rate yet (one 1% tick over 3 min would read as 20%/h)
 export const MAX_SAMPLES = 240
 export const RING_SEGMENTS = 48
 export const HUD_HOT_PERCENT = 85

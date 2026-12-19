@@ -556,44 +556,66 @@ _RESULT_FAIL_RE = re.compile(r"\b(FAIL(ED|URE)?|ERROR)\b|\u2717|\u2715", re.IGNO
 _RESULT_PASS_RE = re.compile(r"\.\.\.\s*ok\b|\bok\b|\bPASS(ED)?\b|\u2713|\u2714", re.IGNORECASE)
 
 
+_SKIP_RE = re.compile(r"\b(skip(ped)?|ignored|deselected|xfail(ed)?|pending|todo)\b", re.IGNORECASE)
+# a line that defines a test, in the languages zcrew meets (Python, JS/TS, Rust, Go, C#/Java)
+_TEST_DEF_RE = re.compile(r"\b(def|fn|func|function|class|void|async)\b|\b(it|test|describe)\s*\(|\[(Test|Fact|Theory)\]|@Test")
+
+
+def test_leaf(name: str) -> str:
+    """The part of a test id that the code and the test output both name:
+    ``Suite.test_x`` -> ``test_x``, ``tests/x.py::test_y[1]`` -> ``test_y``."""
+    base = re.sub(r"\[[^\]]*\]$", "", name.strip("`"))  # parametrized ids: drop the [..] case
+    parts = [p for p in re.split(r"[.:/]+", base) if p]
+    return parts[-1] if parts else base
+
+
 def test_defined(cwd: str, name: str, run: Runner = subprocess.run) -> bool | None:
-    """Whether a test called ``name`` (its last part: ``Suite.test_x`` -> ``test_x``) is
-    written in the repository's files; None when git cannot tell."""
-    leaf = re.split(r"[.:/\[]+", name.strip("`"))
-    leaf = [p for p in leaf if p]
-    word = leaf[-1] if leaf else name
+    """Whether a test called ``name`` is defined in the repository: a line in a test file,
+    or a line that reads like a definition, names it. A mention in docs or a comment
+    elsewhere does not count. None when git cannot tell."""
+    word = test_leaf(name)
     try:
-        done = run(["git", "-C", cwd, "grep", "-q", "-I", "-w", "-F", "--untracked", word], capture_output=True,
+        done = run(["git", "-C", cwd, "grep", "-n", "-I", "-w", "-F", "--untracked", word], capture_output=True,
                    text=True, errors="replace", timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
-    if done.returncode == 0:
-        return True
     if done.returncode == 1:
         return False
-    return None
+    if done.returncode != 0:
+        return None
+    for hit in (done.stdout or "").splitlines():
+        path, _, rest = hit.partition(":")
+        _lineno, _, text = rest.partition(":")
+        if is_test_path(path) or _TEST_DEF_RE.search(text):
+            return True
+    return False
 
 
 def test_result(name: str, outputs: Mapping[str, tuple[int | None, str]]) -> tuple[str, str]:
-    """A named test's verdict from the VERIFY outputs: the lines that name it say
-    whether it passed or failed; a test no output names is INCONCLUSIVE."""
-    leaf = [p for p in re.split(r"[.:/\[]+", name) if p]
-    word = leaf[-1] if leaf else name
+    """A named test's verdict from the VERIFY outputs. Only a line that names the test and
+    says how it went counts: a pass marker (``... ok``, ``PASSED``, ``✓``) is PASS, a fail
+    marker is FAIL, skipped / ignored / deselected is INCONCLUSIVE. A command's exit code
+    says nothing about one test, so a line with no marker (``?? tests/test_x.py``) is ignored."""
+    word = test_leaf(name)
     pattern = re.compile(r"(?<![\w])%s(?![\w])" % re.escape(word))
-    seen_pass = seen_fail = False
-    for command, (code, text) in outputs.items():
+    seen_pass = seen_fail = seen_skip = False
+    for _command, (_code, text) in outputs.items():
         for line in text.splitlines():
             if not pattern.search(line):
                 continue
-            if _RESULT_FAIL_RE.search(line):
+            if _SKIP_RE.search(line):
+                seen_skip = True
+            elif _RESULT_FAIL_RE.search(line):
                 seen_fail = True
-            elif _RESULT_PASS_RE.search(line) or code == 0:
+            elif _RESULT_PASS_RE.search(line):
                 seen_pass = True
     if seen_fail:
         return "FAIL", f"test {name} failed in VERIFY output"
+    if seen_skip:
+        return "INCONCLUSIVE", f"test {name} was skipped, ignored or deselected in VERIFY output"
     if seen_pass:
         return "PASS", f"test {name} passed in VERIFY output"
-    return "INCONCLUSIVE", (f"test {name} is in the code, but no VERIFY output names it "
+    return "INCONCLUSIVE", (f"test {name} is in the code, but no VERIFY output says how it went "
                             "(run the suite verbosely, e.g. unittest -v / pytest -v / cargo test)")
 
 
@@ -752,8 +774,13 @@ def build_report(
                                             else "PASS"),
     }
     if failed and not self_check:
+        thread_cap = compat.MAX_CORRECTIONS_PER_THREAD \
+            if compat.effective_setting(work_dir, "contractLint", env) != "off" else None
         if rnd >= budget:
             report["budget_exhausted"] = True
+        elif thread_cap is not None and rnd >= thread_cap:
+            # the bridge refuses a further message on this thread: the next round is a new thread
+            report["thread_limit"] = thread_cap
         else:
             report["draft"] = draft_correction(checks, rnd + 1, budget, acceptance)
     return report
@@ -794,6 +821,9 @@ def render(report: dict[str, Any]) -> str:
         out.append("VERDICT: INCONCLUSIVE  -> a proof could not run; that is not a pass (accept needs --override)")
     if report.get("budget_exhausted"):
         out.append("BUDGET EXHAUSTED: stop and report to the user what was tried, what fails, and what decision you need.")
+    elif report.get("thread_limit"):
+        out.append(f"THREAD LIMIT: {report['thread_limit']} corrections were sent on this thread; start a new thread with "
+                   "a full contract that includes what you learned (the bridge refuses another message here).")
     elif report.get("draft"):
         out += ["", "--- draft correction (edit, then send to the same thread) ---", report["draft"]]
     return "\n".join(out) + "\n"

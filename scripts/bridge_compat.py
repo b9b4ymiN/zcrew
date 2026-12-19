@@ -982,6 +982,14 @@ _PROOF_TOKEN_RE = re.compile(
 _TEST_ID_RE = re.compile(r"[_.:/\d]|[a-z][A-Z]")
 
 
+def is_proof_command(item: str) -> bool:
+    """A backticked span in a proof that zcrew gate runs: a command line (``npm test``,
+    ``./check.sh``), never one bare word. In VERIFY a bare word is a command (``pytest``),
+    but a proof is prose, and `` `true` `` or `` `total` `` there is a value, not a program."""
+    token = (item or "").strip()
+    return is_verify_command(token) and (any(ch.isspace() for ch in token) or token.startswith(("./", ".\\")))
+
+
 def proof_items(proof: str) -> tuple[list[str], list[str]]:
     """(test names, commands to run) named in one proof."""
     tests: list[str] = []
@@ -993,7 +1001,7 @@ def proof_items(proof: str) -> tuple[list[str], list[str]]:
             tests.append(name)
         elif bare and _TEST_ID_RE.search(bare):
             tests.append(bare)
-        elif m.group("cmd") and is_verify_command(m.group("cmd").strip()):
+        elif m.group("cmd") and is_proof_command(m.group("cmd").strip()):
             commands.append(m.group("cmd").strip())
     return list(dict.fromkeys(tests)), list(dict.fromkeys(commands))
 _PROOF_GATE_RE = re.compile(r"(?<![\w-])gate\s+(scope|do-not|tests|verify|history)\b", re.IGNORECASE)
@@ -1033,7 +1041,7 @@ def is_correction(prompt: str) -> bool:
 
 
 def lint_contract(prompt: str, *, corrections_so_far: int | None = None,
-                  max_corrections: int = MAX_CORRECTIONS_PER_THREAD) -> dict:
+                  max_corrections: int = MAX_CORRECTIONS_PER_THREAD, follow_up: bool = False) -> dict:
     """Contract v2 check before a worker gets the contract (``zcrew lint``, agent-start).
 
     Returns ``ok``, ``errors`` (the contract is not sent while any stand),
@@ -1043,7 +1051,7 @@ def lint_contract(prompt: str, *, corrections_so_far: int | None = None,
     """
     errors: list[str] = []
     warnings: list[str] = []
-    if is_correction(prompt):
+    if follow_up or is_correction(prompt):
         if corrections_so_far is not None and corrections_so_far >= max_corrections:
             errors.append(
                 "this would be correction %d on one thread; after %d, start a new thread with a full "
@@ -1068,7 +1076,13 @@ def lint_contract(prompt: str, *, corrections_so_far: int | None = None,
         if ac["kind"] == "none":
             errors.append("acceptance criterion %d has no proof: end it with \"- proof: test <name>\", "
                           "a `command`, \"gate <check>\" or the value to read back" % ac["n"])
-        elif ac["kind"] == "judgment":
+        single = [t.strip() for t in _BACKTICK_RE.findall(ac["proof"])
+                  if t.strip() and not any(ch.isspace() for ch in t.strip()) and is_verify_command(t.strip())
+                  and not re.match(r"(?i)^test\b", t.strip()) and t.strip() not in ac["tests"]]
+        if single:
+            warnings.append("acceptance criterion %d: `%s` is one word, so it is read as a value, not run; write the "
+                            "whole command (`npm test -- x`) or \"test NAME\"" % (ac["n"], single[0]))
+        if ac["kind"] == "judgment":
             warnings.append("acceptance criterion %d is proven by judgment only (%s); the reviewer decides it"
                             % (ac["n"], ac["proof"][:60]))
     if kind in TYPE_EVIDENCE and criteria:
@@ -1325,9 +1339,9 @@ def check_start(args: Mapping[str, Any], env: Mapping[str, str], mode: str) -> d
     if mode == "off" or not isinstance(prompt, str):
         return None
     if args.get("threadId"):
-        if not is_correction(prompt):
-            return None  # a follow-up that is not a correction: nothing to check
-        return lint_contract(prompt, corrections_so_far=corrections_on(env, args.get("threadId")))
+        # every message on a thread is a round (the gate record counts them all), so the
+        # limit applies to all of them, "REVIEW RESULT" or not
+        return lint_contract(prompt, corrections_so_far=corrections_on(env, args.get("threadId")), follow_up=True)
     return lint_contract(prompt)
 
 

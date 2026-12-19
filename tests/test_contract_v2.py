@@ -235,6 +235,15 @@ class ContractLintHookTests(unittest.TestCase):
         self.assertIn("correction 3 on one thread", caught.exception.message)
         self.assertEqual(len(m.started), 3)
 
+    def test_any_follow_up_counts_toward_the_thread_limit(self) -> None:
+        m = self.manager()
+        m.start({"prompt": V2, "cwd": str(self.work), "timeout": 1800})
+        for text in ("please also cover the empty case", "and keep the old names"):
+            m.start({"prompt": text, "cwd": str(self.work), "threadId": "sess_t1", "timeout": 1800})
+        with self.assertRaises(compat.ContractRefused):
+            m.start({"prompt": "one more thing", "cwd": str(self.work), "threadId": "sess_t1", "timeout": 1800})
+        self.assertEqual(len(m.started), 3)
+
     def test_warn_starts_and_reports_the_errors(self) -> None:
         self.config(contractLint="warn")
         m = self.manager()
@@ -319,7 +328,7 @@ class AcceptanceGateTests(tg.RepoFixture):
         report = self.report(self.v2_record(["Title shows - proof: test test_title"]))
         [ac] = report["acceptance"]
         self.assertEqual(ac["status"], "INCONCLUSIVE")
-        self.assertIn("no VERIFY output names it", ac["detail"])
+        self.assertIn("no VERIFY output says how it went", ac["detail"])
         self.assertEqual((report["mechanical"], report["verdict"]), ("PASS", "INCONCLUSIVE"))
 
     def test_a_named_test_that_fails_in_verify_fails(self) -> None:
@@ -327,6 +336,51 @@ class AcceptanceGateTests(tg.RepoFixture):
         verify = [f'"{PY}" -c "import sys; print(\'FAIL: test_title\'); sys.exit(1)"']
         report = self.report(self.v2_record(["Title shows - proof: test test_title"], verify=verify))
         self.assertEqual(report["acceptance"][0]["status"], "FAIL")
+
+    def test_skipped_and_unmarked_lines_are_never_a_pass(self) -> None:
+        # review finding: a line that only names the test, in a command that exited 0, used to count as PASS
+        self.write("src/hero/test_hero.py", "def test_title():\n    pass\n")
+        cases = {
+            "test_title (hero.Tests.test_title) ... skipped 'no db'": "INCONCLUSIVE",
+            "test hero::test_title ... ignored": "INCONCLUSIVE",
+            "src/hero/test_hero.py::test_title DESELECTED": "INCONCLUSIVE",
+            "?? src/hero/test_title.py": "INCONCLUSIVE",
+            "test_title (hero.Tests.test_title) ... ok": "PASS",
+            "src/hero/test_hero.py::test_title PASSED": "PASS",
+        }
+        for line, expected in cases.items():
+            verify = [f'"{PY}" -c "print({line!r})"']
+            report = self.report(self.v2_record(["Title shows - proof: test test_title"], verify=verify))
+            self.assertEqual(report["acceptance"][0]["status"], expected, line)
+
+    def test_a_mention_outside_tests_is_not_a_test(self) -> None:
+        self.write("docs/notes.md", "we should add test_title one day\n")
+        report = self.report(self.v2_record(["Title shows - proof: test test_title"]))
+        self.assertEqual(report["acceptance"][0]["status"], "FAIL")
+        self.assertIn("not in the code", report["acceptance"][0]["detail"])
+
+    def test_parametrized_ids_use_the_test_name(self) -> None:
+        self.assertEqual(gate.test_leaf("tests/x.py::test_y[1]"), "test_y")
+        self.assertEqual(gate.test_leaf("Suite.test_x"), "test_x")
+        self.assertEqual(gate.test_leaf("`ws_a`"), "ws_a")
+
+    def test_a_one_word_proof_is_never_run(self) -> None:
+        ac = compat.parse_acceptance(["Flag is on - proof: read back value `true`"])[0]
+        self.assertEqual((ac["commands"], ac["kind"]), ([], "judgment"))
+        report = self.report(self.v2_record(["Flag is on - proof: read back value `true`"]))
+        self.assertEqual(report["acceptance"][0]["status"], "JUDGMENT")
+        self.assertEqual(self.by_name(report, "proof"), [])
+        lint = compat.lint_contract(V2.replace("proof: docs/adr/0007 explains the choice", "proof: `true`"))
+        self.assertTrue(any("`true` is one word" in w for w in lint["warnings"]))
+
+    def test_after_two_corrections_the_gate_asks_for_a_new_thread(self) -> None:
+        data = self.v2_record([f'Fails - proof: `"{PY}" -c "import sys; sys.exit(1)"`'])
+        data["rounds"] = 3  # the contract and two corrections
+        report = self.report(data)
+        self.assertEqual(report.get("thread_limit"), 2)
+        self.assertNotIn("draft", report)
+        self.assertIn("THREAD LIMIT", gate.render(report))
+        self.assertIn("draft", self.report({**data, "rounds": 2}))  # one correction so far: a draft as before
 
     def test_a_command_that_cannot_run_is_inconclusive(self) -> None:
         report = self.report(self.v2_record([f'Runs - proof: `"{PY}" -c "print(1)"`']), verify=False)
