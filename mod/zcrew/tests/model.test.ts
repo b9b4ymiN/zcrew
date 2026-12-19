@@ -3,8 +3,8 @@ import { describe, expect, test } from 'claude-code/testing'
 import type { RunView } from '../types'
 import type { Seg } from '../hooks/model'
 import {
-  BACKGROUND_GRACE_MS, OBSERVE_ERRORS_TO_FAIL, STALL_MS, activityOf, agoText, bandLines, bandRows, bandVisible, boxFromConfig, boxOf, capText,
-  chromeText, detailOf, failureLabel, fitPath, fitText, gateSummary, iconOf, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, meter,
+  BACKGROUND_GRACE_MS, OBSERVE_ERRORS_TO_FAIL, CONTEXT_WARN_PERCENT, STALL_MS, activityOf, agoText, bandLines, bandRows, bandVisible, boxFromConfig, boxOf, capText,
+  chromeText, contextCrossed, contextPercent, contextText, detailOf, failureLabel, fitPath, fitText, gateSummary, iconOf, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, meter,
   notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, recordIdOf, slots, slotSquares, stageOf, statusText, titleOf,
   turnOver, usageText, wakeMessage,
 } from '../hooks/model'
@@ -598,5 +598,52 @@ describe('HUD status line', () => {
     )
     expect(status).not.toMatch(EMOJI)
     for (const line of bandLines(runs, NOW, BOX, 'th', 3, cap)) expect(line).not.toMatch(EMOJI)
+  })
+})
+
+describe('context gauge', () => {
+  test('liveOf carries last_context_tokens, and only a real count', () => {
+    const base = { activity: [], counts: undefined, last_at_ms: null }
+    expect(liveOf({ ...base, last_context_tokens: 75_000 }, NOW)?.context).toBe(75_000)
+    expect(liveOf({ ...base, last_context_tokens: null }, NOW)?.context).toBeUndefined() // a worker that has not stepped yet
+    expect(liveOf({ ...base, last_context_tokens: -5 }, NOW)?.context).toBeUndefined()
+    expect(liveOf({ ...base, last_context_tokens: 'many' }, NOW)?.context).toBeUndefined()
+  })
+
+  test('percent is tokens over the window, clamped, and unknown without a usable window', () => {
+    expect(contextPercent(75_000, 150_000)).toBe(50)
+    expect(contextPercent(93_000, 500_000)).toBe(19) // 18.6 rounds up
+    expect(contextPercent(600_000, 500_000)).toBe(100)
+    expect(contextPercent(75_000, 0)).toBeUndefined()
+    expect(contextPercent(75_000, -1)).toBeUndefined()
+    expect(contextPercent(75_000, Number.NaN)).toBeUndefined()
+    expect(contextPercent(undefined, 500_000)).toBeUndefined()
+  })
+
+  test('text is meter, percent and tokens; with no window only the tokens', () => {
+    expect(contextText(93_000, 500_000, 'en')).toBe('▰▱▱▱▱ 19% · 93k')
+    expect(contextText(500_000, 500_000, 'th')).toBe('▰▰▰▰▰ 100% · 500k')
+    expect(contextText(950, 500_000, 'en')).toBe('▱▱▱▱▱ 0% · 950')
+    expect(contextText(93_000, 0, 'en')).toBe('93k')
+    expect(contextText(undefined, 500_000, 'en')).toBe('')
+  })
+
+  test('the warning fires once, on the way up past the threshold', () => {
+    expect(CONTEXT_WARN_PERCENT).toBe(85)
+    expect(contextCrossed(undefined, 90)).toBe(true) // first reading already hot
+    expect(contextCrossed(84, 85)).toBe(true)
+    expect(contextCrossed(85, 90)).toBe(false) // already warned
+    expect(contextCrossed(90, 80)).toBe(false) // after a compaction
+    expect(contextCrossed(40, undefined)).toBe(false)
+  })
+
+  test('the band flags the hottest active worker from the warning share up', () => {
+    const hot = run({ runId: 'a', live: { files: 0, commands: 0, errors: 0, context: 460_000 } }) // 92%
+    const cool = run({ runId: 'b', live: { files: 0, commands: 0, errors: 0, context: 100_000 } }) // 20%
+    const text = (runs: RunView[], window: number) => bandRows(runs, NOW, BOX, 'en', 3, undefined, window)[0].map(s => s.text).join('')
+    expect(text([hot, cool], 500_000)).toContain('⚠ ctx 92%')
+    expect(text([cool], 500_000)).not.toContain('ctx')
+    expect(text([hot], 0)).not.toContain('ctx') // unknown window: no percent to flag
+    expect(text([{ ...hot, status: 'completed' }, cool], 500_000)).not.toContain('ctx') // a finished run is no warning
   })
 })
