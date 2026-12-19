@@ -2,7 +2,9 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
-## Unreleased
+## 0.17.1 — 2026-12-20
+
+Workers can use models released after the ZCode installer, like GLM-5.4.
 
 ### Fixed
 
