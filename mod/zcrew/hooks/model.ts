@@ -38,7 +38,7 @@ const WORDS = {
     paneContext: 'บริบท', paneEdit: 'แก้', paneRun: 'รัน', paneLast: 'ล่าสุด', paneFiles: 'ไฟล์', paneTimes: 'ครั้ง',
     hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'ชน', hudStop: 'ชนลิมิตก่อนรีเซ็ต · หยุดส่งงานใหม่',
     hudAtReset: 'ถึงรีเซ็ต ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'LAST 24H', hudNoUsage: 'ยังไม่มีข้อมูล usage',
-    orders: 'คำสั่ง', close: 'ปิด', reviewNow: 'ให้ Claude ตรวจ', dismiss: 'ปิดการ์ด', stale: 'ค้าง', hours: 'ชม.', prev: 'ก่อน', next: 'ถัดไป', correction: 'ข้อความแก้งาน', firstContract: 'คำสั่งแรก',
+    orders: 'คำสั่ง', close: 'ปิด', closed: 'ปิดแล้ว', reviewNow: 'ให้ Claude ตรวจ', dismiss: 'ปิดการ์ด', stale: 'ค้าง', hours: 'ชม.', prev: 'ก่อน', next: 'ถัดไป', correction: 'ข้อความแก้งาน', firstContract: 'คำสั่งแรก',
     notKept: '(ไม่ได้เก็บไว้: run นี้เริ่มก่อน zcrew จะเก็บคำสั่งทุกรอบ)', notGated: 'ยังไม่ได้ gate',
     moreLines: 'บรรทัดเพิ่ม', loading: 'กำลังโหลด contract…', noContract: 'อ่าน contract ไม่ได้',
     v1: '(contract v1: ไม่ได้ระบุ)',
@@ -62,7 +62,7 @@ const WORDS = {
     paneContext: 'context', paneEdit: 'edit', paneRun: 'run', paneLast: 'last', paneFiles: 'files', paneTimes: 'runs',
     hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'hits', hudStop: 'hits the limit before reset · stop new work',
     hudAtReset: 'at reset ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'LAST 24H', hudNoUsage: 'no usage data yet',
-    orders: 'orders', close: 'close', reviewNow: 'review now', dismiss: 'dismiss', stale: 'stale', hours: 'h', prev: 'prev', next: 'next', correction: 'correction', firstContract: 'first contract',
+    orders: 'orders', close: 'close', closed: 'closed', reviewNow: 'review now', dismiss: 'dismiss', stale: 'stale', hours: 'h', prev: 'prev', next: 'next', correction: 'correction', firstContract: 'first contract',
     notKept: '(not kept: this run started before zcrew kept every round)', notGated: 'not gated yet',
     moreLines: 'more lines', loading: 'loading the contract…', noContract: 'cannot read the contract',
     v1: '(v1 contract: none named)',
@@ -225,13 +225,65 @@ function codexRound(runId: string): { base: string; round: number } {
   return at > 0 && Number.isInteger(n) && n >= 2 ? { base: runId.slice(0, at), round: n } : { base: runId, round: 1 }
 }
 
+/** A card plus the gate record its verdicts are kept in: agent-start sets it, a correction inherits it from the card it replaces. */
+export type Card = RunView & { recordId?: string }
+
+/** The record the bridge named in an agent-start result (`gate.record`: the file name without `.json`), when it did. */
+export function gateRecordOf(snap: Record<string, unknown> | undefined): string | undefined {
+  const record = parseSnapshot(snap?.gate)?.record
+  return typeof record === 'string' && record.length > 0 ? record : undefined
+}
+
 /**
- * The gate record a run's verdicts live in: every round of a Codex run shares
- * the one file named after its first round (`<base>.json`); any other run has
- * its own `<runId>.json`.
+ * The gate record a run's verdicts live in. Every round of a thread shares the
+ * one file named after its first run (`<base>.json`): the card's own record id
+ * when it has one, else the first run the board knows for its thread, else the
+ * run itself. Codex ids carry their base (`<base>.r2` is a correction of
+ * `<base>`), which wins over anything else.
  */
-export function recordIdOf(run: Pick<RunView, 'runId' | 'worker'>): string {
-  return run.worker === 'codex' ? codexRound(run.runId).base : run.runId
+export function recordIdOf(run: RunView, board: RunView[] = []): string {
+  if (run.worker === 'codex') return codexRound(run.runId).base
+  const own = (run as Card).recordId
+  if (own) return own
+  const thread = run.threadId === undefined ? [] : board.filter(r => r.threadId === run.threadId)
+  return thread.length > 0 ? recordIdOf([...thread].sort((a, b) => a.round - b.round)[0]) : run.runId
+}
+
+/**
+ * The record id a new card starts with: the one the bridge named, else what
+ * the thread's earlier card resolved to (an older bridge names nothing).
+ * Undefined for a thread's first card: its file is named after itself.
+ */
+export function recordIdAtStart(snap: Record<string, unknown>, earlier: RunView | undefined, board: RunView[]): string | undefined {
+  return gateRecordOf(snap) ?? (earlier ? recordIdOf(earlier, board) : undefined)
+}
+
+type VerdictEntry = { round?: number; verdict: string }
+
+/**
+ * The verdict a gate record holds for one run of its thread: the newest entry
+ * whose `round` is the run's index in `runIds` (an entry without a `round`
+ * counts for any). A record without `runIds` speaks with its last verdict; one
+ * that has them says nothing for a run it does not list or a round without a
+ * verdict of its own — round 0's reject does not settle round 1.
+ */
+export function verdictFor(record: Record<string, unknown> | undefined, runId: string): string | undefined {
+  const entries: VerdictEntry[] = []
+  for (const item of Array.isArray(record?.verdicts) ? record.verdicts as unknown[] : []) {
+    const entry = parseSnapshot(item)
+    const verdict = entry?.verdict
+    if (typeof verdict === 'string' && verdict.length > 0) {
+      entries.push({ verdict, ...(typeof entry?.round === 'number' && Number.isInteger(entry.round) ? { round: entry.round } : {}) })
+    }
+  }
+  const last = entries[entries.length - 1]
+  if (!last) return undefined
+  const ids = Array.isArray(record?.runIds) ? record.runIds.map(String) : undefined
+  const at = ids === undefined ? -1 : ids.indexOf(runId)
+  if (ids === undefined) return last.verdict
+  if (at < 0) return undefined
+  const mine = entries.filter(e => e.round === undefined || e.round === at)
+  return mine.length > 0 ? mine[mine.length - 1].verdict : undefined
 }
 
 const CODEX_TERMINAL = new Set(['completed', 'failed', 'cancelled'])
@@ -313,9 +365,10 @@ export function boxOf(run: Pick<RunView, 'boxMs'>, defaultBoxMs: number): number
   return typeof run.boxMs === 'number' && run.boxMs > 0 ? run.boxMs : defaultBoxMs
 }
 
-/** Where a run stands, for ordering and icons: attention first. */
-export function stageOf(run: RunView, now: number, boxMs: number): 'attention' | 'near' | 'queued' | 'running' | 'review' | 'accepted' | 'rejected' {
-  if (run.verdict === 'accept' || run.verdict === 'closed') return 'accepted'
+/** Where a run stands, for ordering and icons: attention first. `closed` is a run put away without a verdict of pass or fail. */
+export function stageOf(run: RunView, now: number, boxMs: number): 'attention' | 'near' | 'queued' | 'running' | 'review' | 'accepted' | 'rejected' | 'closed' {
+  if (run.verdict === 'closed') return 'closed'
+  if (run.verdict === 'accept') return 'accepted'
   if (run.verdict === 'reject') return 'rejected'
   if (run.stalled) return 'attention'
   if (run.status === 'background') return 'attention'
@@ -328,8 +381,8 @@ export function stageOf(run: RunView, now: number, boxMs: number): 'attention' |
   return 'review'
 }
 
-const ICON = { attention: '✗', near: '▲', queued: '⏸', running: '▶', review: '◎', accepted: '✓', rejected: '↩' } as const
-const ORDER = { attention: 0, near: 1, queued: 2, running: 3, review: 4, rejected: 5, accepted: 6 } as const
+const ICON = { attention: '✗', near: '▲', queued: '⏸', running: '▶', review: '◎', accepted: '✓', rejected: '↩', closed: '○' } as const
+const ORDER = { attention: 0, near: 1, queued: 2, running: 3, review: 4, rejected: 5, accepted: 6, closed: 7 } as const
 
 export function sorted(runs: RunView[], now: number, boxMs: number): RunView[] {
   return [...runs].sort((a, b) =>
@@ -360,6 +413,7 @@ export function detailOf(run: RunView, now: number, boxMs: number, lang: Lang): 
     // the wait goes first: a narrow pane cuts the end of the line
     return `${waitText(run, now, lang)}${run.gate ? `${w.gatePass} · ` : ''}${w.waitClaude}`
   }
+  if (stage === 'closed') return w.closed
   return stage === 'accepted' ? w.accepted : w.rejected
 }
 
@@ -376,7 +430,7 @@ export function bandVisible(runs: RunView[], now: number): boolean {
 export function stageColor(stage: string): string | undefined {
   const colors: Record<string, string> = {
     attention: 'error', near: 'warning', queued: 'subtle', running: 'claude',
-    review: 'suggestion', accepted: 'success', rejected: 'suggestion',
+    review: 'suggestion', accepted: 'success', rejected: 'suggestion', closed: 'subtle',
   }
   return colors[stage]
 }
@@ -500,7 +554,7 @@ export function paneSections(runs: RunView[], now: number, boxMs: number): PaneG
     if (stage === 'running' || stage === 'near' || stage === 'queued') groups.active.push(run)
     else if (stage === 'attention') groups.attention.push(run)
     else if (stage === 'review') groups.review.push(run)
-    else groups.done.push(run) // accepted | rejected
+    else groups.done.push(run) // accepted | rejected | closed
   }
   return (['active', 'attention', 'review', 'done'] as const)
     .filter(key => groups[key].length > 0)
@@ -1158,7 +1212,9 @@ export function nudgeMessage(waiting: RunView[], now: number, others = 0): strin
   const lines = ['[zcrew] These worker runs finished but still wait for your decision; the user sees them as waiting until you record one:']
   for (const run of waiting) {
     const gate = run.worker === 'codex' ? 'zcrew cx gate' : 'zcrew gate'
-    const id = recordIdOf(run)
+    // `zcrew gate` resolves any run of the thread, so each run is told to record under the id Claude
+    // knows it by: its own, or for a Codex round the base its record is named after
+    const id = run.worker === 'codex' ? recordIdOf(run) : run.runId
     const state = run.gate ? `gate MECHANICAL ${run.gate.mechanical}${run.gate.dod ? `, ${dodText(run.gate.dod)}` : ''}` : 'gate not run yet'
     lines.push(`- ${run.runId} "${run.title}": waiting ${minutes(now - (run.endedAt ?? now))} min; ${state}. Record it: \`${gate} ${id} --accept "..."\` or \`--reject "..."\`.`)
   }

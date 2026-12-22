@@ -10,8 +10,8 @@ import {
 import {
   BACKGROUND_GRACE_MS, OBSERVE_ERRORS_TO_FAIL, CONTEXT_WARN_PERCENT, STALL_MS, activityOf, agoText, bandLines, bandRows, bandVisible, boxFromConfig, boxOf, capText,
   chromeText, contextCrossed, contextPercent, contextText, detailOf, failureLabel, fitPath, fitText, gateSummary, iconOf, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, meter,
-  notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, recordIdOf, slots, slotSquares, stageOf, statusText, titleOf,
-  turnOver, usageText, wakeMessage,
+  notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, recordIdAtStart, recordIdOf, slots, slotSquares, stageColor, stageOf, statusText, titleOf,
+  turnOver, usageText, verdictFor, wakeMessage,
 } from '../hooks/model'
 
 const BOX = 20 * 60_000
@@ -43,7 +43,7 @@ describe('model', () => {
     expect(stageOf(run({ status: 'completed', gate: { mechanical: 'FAIL', summary: 'x' } }), NOW, BOX)).toBe('attention')
     expect(stageOf(run({ status: 'failed' }), NOW, BOX)).toBe('attention')
     expect(stageOf(run({ status: 'completed', verdict: 'accept' }), NOW, BOX)).toBe('accepted')
-    expect(stageOf(run({ status: 'completed', verdict: 'closed' }), NOW, BOX)).toBe('accepted')
+    expect(stageOf(run({ status: 'completed', verdict: 'closed' }), NOW, BOX)).toBe('closed') // put away without a verdict of pass or fail
     expect(stageOf(run({ status: 'completed', verdict: 'reject' }), NOW, BOX)).toBe('rejected')
   })
 
@@ -689,7 +689,7 @@ describe('HUD', () => {
 
   test('burn rate needs a few minutes of readings and never goes negative', () => {
     const s = [{ at: NOW, percent: 10 }, { at: NOW + 10 * MIN, percent: 12 }]
-    expect(burnRate(s, NOW + 10 * MIN)).toBeCloseTo(12)
+    expect(Math.round((burnRate(s, NOW + 10 * MIN) ?? 0) * 100) / 100).toBe(12) // Claude Code's test runner has no toBeCloseTo
     expect(burnRate([{ at: NOW, percent: 10 }, { at: NOW + MIN, percent: 11 }], NOW + MIN)).toBeUndefined() // 1 min: too short
     expect(burnRate([{ at: NOW, percent: 50 }, { at: NOW + 3 * MIN, percent: 51 }], NOW + 3 * MIN)).toBeUndefined() // one 1% tick is not 20%/h
     expect(burnRate([{ at: NOW, percent: 10 }], NOW)).toBeUndefined()
@@ -939,6 +939,104 @@ describe('runs waiting for the verdict', () => {
     expect(merged.cx_1.nudges).toBe(1)
     expect(merged.cx_1.nudgedAt).toBe(NOW - 60_000)
     expect(nudgeDue([merged.cx_1], NOW, BOX)).toEqual([])
+  })
+})
+
+describe('gate records: every round of a thread shares one file', () => {
+  const ID = 'codex_20261107101500_ab12'
+  const first = run({ runId: 'run_a', threadId: 'th_7', status: 'completed', round: 0 })
+  const settled = { runIds: ['run_a', 'run_b'], rounds: 2, verdicts: [{ round: 0, verdict: 'reject' }, { round: 1, verdict: 'accept' }] }
+
+  test('verdictFor reads only this round', () => {
+    expect(verdictFor(settled, 'run_a')).toBe('reject')
+    expect(verdictFor(settled, 'run_b')).toBe('accept')
+    // the last verdict belongs to round 0: it does not settle round 1
+    expect(verdictFor({ runIds: ['run_a', 'run_b'], rounds: 2, verdicts: [{ round: 0, verdict: 'reject' }] }, 'run_b')).toBeUndefined()
+    expect(verdictFor({ runIds: ['run_a'], verdicts: [{ round: 0, verdict: 'reject' }, { round: 0, verdict: 'accept' }] }, 'run_a')).toBe('accept') // the newest of the round
+    // a record that says neither which runs it holds nor which round a verdict is for: its last verdict stands
+    expect(verdictFor({ verdicts: [{ verdict: 'accept' }] }, `${ID}.r2`)).toBe('accept')
+    expect(verdictFor({ runIds: ['run_a', 'run_b'], verdicts: [{ verdict: 'accept' }] }, 'run_b')).toBe('accept')
+    expect(verdictFor({ runIds: ['run_a'], verdicts: [] }, 'run_a')).toBeUndefined()
+    expect(verdictFor({ runIds: ['run_a', 'run_b'], verdicts: [{ round: 1, verdict: 'reject' }] }, 'run_c')).toBeUndefined() // a run the record does not list: nobody decided it
+    expect(verdictFor({ runIds: ['run_a', 'run_b'], verdicts: [{ verdict: 'accept' }, { round: 0, verdict: 'reject' }] }, 'run_b')).toBe('accept') // no round named: it counts for any
+    expect(verdictFor({ verdicts: 'junk' }, 'run_a')).toBeUndefined()
+    expect(verdictFor({ runIds: ['run_a'], verdicts: [{ round: 0 }] }, 'run_a')).toBeUndefined()
+    expect(verdictFor(undefined, 'run_a')).toBeUndefined()
+  })
+
+  test('recordIdOf follows the thread', () => {
+    // an older bridge names no record: the thread's earlier card hands its record down
+    expect(recordIdAtStart({}, first, [first])).toBe('run_a')
+    expect(recordIdAtStart({ gate: { record: 'run_z9' } }, first, [first])).toBe('run_z9') // the bridge's name wins
+    expect(recordIdAtStart({ gate: { record: '' } }, first, [first])).toBe('run_a')
+    expect(recordIdAtStart({ gate: { record: 7 } }, first, [first])).toBe('run_a')
+    expect(recordIdAtStart({}, undefined, [first])).toBeUndefined() // a thread's first card: the file is its own
+    const correction = { ...run({ runId: 'run_b', threadId: 'th_7', status: 'completed', round: 1 }), recordId: recordIdAtStart({}, first, [first]) }
+    expect(recordIdOf(correction, [correction])).toBe('run_a') // the base card is gone; its record id stays
+    expect(recordIdOf(correction)).toBe('run_a')
+    // nothing stored: the first run the board knows for the thread, else the run itself
+    expect(recordIdOf(run({ runId: 'run_c', threadId: 'th_7', round: 2 }), [first, run({ runId: 'run_c', threadId: 'th_7', round: 2 })])).toBe('run_a')
+    expect(recordIdOf(run({ runId: 'solo', threadId: 'th_8' }), [first])).toBe('solo')
+    expect(recordIdOf(run({ runId: 'solo' }), [])).toBe('solo')
+    // Codex keeps its base id
+    expect(recordIdOf(run({ runId: `${ID}.r2`, worker: 'codex' }))).toBe(ID)
+    expect(recordIdOf(run({ runId: `${ID}.r2`, worker: 'codex', recordId: 'nope' } as Partial<RunView>), [])).toBe(ID)
+  })
+
+  test('the reminder names a run id zcrew gate resolves', () => {
+    const waiting = { ...run({ runId: 'run_b', threadId: 'th_7', status: 'completed', woke: true, endedAt: NOW - 20 * 60_000, round: 1 }), recordId: 'run_a' }
+    const text = nudgeMessage([waiting, run({ runId: `${ID}.r2`, worker: 'codex', status: 'completed', woke: true, endedAt: NOW - 20 * 60_000 })], NOW)
+    expect(text).toContain('`zcrew gate run_b --accept "..."`') // the run it started, which the thread's record lists
+    expect(text).toContain(`\`zcrew cx gate ${ID} --accept "..."\``)
+    expect(text).not.toContain('zcrew gate run_a') // round 0's id is history, not the run to review
+  })
+
+  test('a closed run is not counted as accepted', () => {
+    const closed = run({ status: 'completed', verdict: 'closed', endedAt: NOW })
+    const accepted = run({ runId: 'ok', status: 'completed', verdict: 'accept', endedAt: NOW })
+    expect(stageOf(closed, NOW, BOX)).toBe('closed')
+    expect(stageOf(run({ status: 'running', verdict: 'closed' }), NOW, BOX)).toBe('closed')
+    expect(detailOf(closed, NOW, BOX, 'th')).toBe('ปิดแล้ว')
+    expect(detailOf(closed, NOW, BOX, 'en')).toBe('closed')
+    expect(stageColor('closed')).toBe('subtle') // dim, where a pass is green
+    expect(stageColor('accepted')).toBe('success')
+    expect(statusText([closed], NOW, BOX, undefined, 'en')).toBeUndefined() // nothing to count
+    expect(statusText([closed, accepted], NOW, BOX, undefined, 'en')).toBe('✓ 1 accepted')
+    expect(statusText([closed, accepted], NOW, BOX, undefined, 'th')).toBe('✓ 1 ผ่าน')
+    expect(bandLines([closed, accepted, run({ runId: 'w' })], NOW, BOX, 'en', 3)[0]).toBe('zcrew  ▶ 1 working · ✓ 1 accepted') // closed adds no check
+    expect(paneSections([closed, accepted], NOW, BOX).map(g => g.key)).toEqual(['done'])
+    const woken = { ...closed, woke: true }
+    expect(waitsForVerdict(woken, NOW, BOX)).toBe(false) // no wait text, no [review now], no reminder
+    expect(waitText(woken, NOW, 'th')).toBe('')
+    expect(isStaleReview(woken, NOW + REVIEW_STALE_MS, BOX)).toBe(false)
+    expect(nudgeDue([woken], NOW, BOX)).toEqual([])
+    expect(nudgeDue([{ ...woken, endedAt: NOW - REVIEW_STALE_MS }], NOW, BOX)).toEqual([])
+    expect(bandVisible([closed], NOW)).toBe(true) // the news lingers, as for any settled run
+    expect(bandVisible([closed], NOW + 3 * 60_000)).toBe(false)
+  })
+
+  test('a zcode correction learns its verdict from the first round\'s record', () => {
+    // `zcrew gate run_a --reject` wrote the thread's record: run_a.json
+    const rejected = { runIds: ['run_a'], rounds: 1, verdicts: [{ round: 0, verdict: 'reject' }] }
+    expect(verdictFor(rejected, 'run_a')).toBe('reject')
+    // the correction replaces the base card; an older bridge names no record, so the card hands it down
+    const correction = { ...run({ runId: 'run_b', threadId: 'th_7', status: 'completed', woke: true, endedAt: NOW, round: 1 }), recordId: recordIdAtStart({}, first, [first]) }
+    const board = [correction]
+    expect(recordIdOf(correction, board)).toBe('run_a')
+    // the bridge lists run_b in the same file when it starts; run_b ends before Claude decides:
+    // round 0's reject is not its verdict, so the card still waits
+    const undecided = { ...rejected, runIds: ['run_a', 'run_b'], rounds: 2 }
+    const waiting = { ...correction, verdict: verdictFor(undecided, correction.runId) }
+    expect(waiting.verdict).toBeUndefined()
+    expect(detailOf(waiting, NOW, BOX, 'th')).toBe('รอ Claude ตัดสิน')
+    expect(waitsForVerdict(waiting, NOW, BOX)).toBe(true)
+    // `zcrew gate run_b --accept` lands in the same file, as round 1
+    const decided = { ...correction, verdict: verdictFor(settled, correction.runId) }
+    expect(decided.verdict).toBe('accept')
+    expect(stageOf(decided, NOW, BOX)).toBe('accepted')
+    expect(detailOf(decided, NOW, BOX, 'th')).toBe('ผ่าน')
+    expect(detailOf(decided, NOW, BOX, 'th')).not.toContain('รอ Claude ตัดสิน')
+    expect(waitsForVerdict(decided, NOW, BOX)).toBe(false)
   })
 })
 

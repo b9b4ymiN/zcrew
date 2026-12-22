@@ -35,10 +35,10 @@ import type { RunView, Viewer } from '../types'
 import {
   DEFAULT_CONTEXT_WINDOW, HANDS_FREE_LIMIT, SERVER, TERMINAL,
   addSample, agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, clipRow, contextCrossed, contextPercent, contextText, contractRows, crewStatusText, detailOf, dodMarks, dodText, fitPath, fitText, fiveHourOf, gateSummary, glyphModeOf, glyphSegs, glyphText, handsFreeNote, hudRows, hudStatusText, iconOf, idleRows, isStaleReview, nudgeDue, nudgeMessage,
-  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, todayOf, recordIdOf, rule, stageColor, stageOf,
-  titleOf, turnOver, waitsForVerdict, wakeMessage, widthOf, words,
+  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, todayOf, recordIdAtStart, recordIdOf, rule, stageColor, stageOf,
+  titleOf, turnOver, verdictFor, waitsForVerdict, wakeMessage, widthOf, words,
 } from './model'
-import type { CapView, GlyphMode, Lang, PaneGroupKey, Seg, TodayView, UsageSample, UsageView } from './model'
+import type { CapView, Card, GlyphMode, Lang, PaneGroupKey, Seg, TodayView, UsageSample, UsageView } from './model'
 
 const PANE = 'zcrew'
 const CONTRACT_PANE = 'zcrew-contract'
@@ -263,14 +263,13 @@ async function observe($: EngineInterface, runId: string): Promise<Record<string
   }
 }
 
-async function readVerdict($: EngineInterface, runId: string): Promise<string | undefined> {
+// The record the thread shares (`<recordId>.json`), read for one run's own round: `zcrew gate --accept/--reject`
+// appends to it, and every round of a thread is in the same file.
+async function readVerdict($: EngineInterface, recordId: string, runId: string): Promise<string | undefined> {
   const home = await homeDir($)
   if (!home) return undefined
   try {
-    const record = parseSnapshot(String(await $.fs.read(`${home}/.zcode-commander/gate/${runId}.json`)))
-    const verdicts = Array.isArray(record?.verdicts) ? (record?.verdicts as Record<string, unknown>[]) : []
-    const last = verdicts[verdicts.length - 1]
-    return last?.verdict ? String(last.verdict) : undefined
+    return verdictFor(parseSnapshot(String(await $.fs.read(`${home}/.zcode-commander/gate/${recordId}.json`))), runId)
   } catch {
     return undefined
   }
@@ -464,10 +463,13 @@ async function tick($: EngineInterface): Promise<void> {
       }
     }
     if (codexDue(await allRuns($), now)) await pollCodex($, now)
-    for (const run of await allRuns($)) {
-      if (isActive(run) || run.verdict) continue
-      const verdict = await readVerdict($, recordIdOf(run)) // recorded by `zcrew gate --accept/--reject`; all Codex rounds share the base's record
-      if (verdict) await patch($, run.runId, { verdict })
+    const board = await allRuns($)
+    for (const run of board) {
+      if (isActive(run) || (run.verdict && run.verdict !== 'closed')) continue // an accept can still follow a close
+      // recorded by `zcrew gate --accept/--reject` (agent-close writes `closed`): every round of a thread reads
+      // the thread's one record, and only its own round's verdict settles it
+      const verdict = await readVerdict($, recordIdOf(run, board), run.runId)
+      if (verdict && verdict !== run.verdict) await patch($, run.runId, { verdict })
     }
     await nudge($, now)
     if ((await allRuns($)).some(isActive)) await readCap($)
@@ -494,8 +496,9 @@ async function rememberStart($: EngineInterface, args: Record<string, unknown>, 
   const now = await $.clock.now()
   const thread = args.threadId ? String(args.threadId) : undefined
   await update($, runs, current => {
-    const earlier = thread ? Object.values(current).find(r => r.threadId === thread) : undefined
-    const run: RunView = {
+    const board = Object.values(current)
+    const earlier = thread ? board.find(r => r.threadId === thread) : undefined
+    const run: Card = {
       runId,
       threadId: thread ?? (snap.threadId ? String(snap.threadId) : undefined),
       title: earlier?.title ?? titleOf(args.prompt),
@@ -504,6 +507,8 @@ async function rememberStart($: EngineInterface, args: Record<string, unknown>, 
       tools: [],
       startedAt: now,
       round: earlier ? earlier.round + 1 : 0,
+      // every round shares the thread's gate record: the bridge names it, else the card it replaces hands it down
+      recordId: recordIdAtStart(snap, earlier, board),
     }
     const boxMs = timeboxMs(snap) // each run's box comes from its own start, never the base's
     if (boxMs !== undefined) run.boxMs = boxMs
@@ -520,9 +525,14 @@ async function rememberStart($: EngineInterface, args: Record<string, unknown>, 
 }
 
 async function markClosed($: EngineInterface, runId: string): Promise<void> {
+  const board = await allRuns($)
+  const card = board.find(r => r.runId === runId)
+  if (!card) return
+  // Claude often accepts and closes in one go, before a tick has read the accept
+  const verdict = await readVerdict($, recordIdOf(card, board), runId) ?? 'closed'
   await update($, runs, current => {
     const run = current[runId]
-    return run && !run.verdict ? { ...current, [runId]: { ...run, verdict: 'closed' } } : current
+    return run && !run.verdict ? { ...current, [runId]: { ...run, verdict } } : current
   })
   await refreshChrome($)
 }
