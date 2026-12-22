@@ -366,12 +366,12 @@ def execute(args: argparse.Namespace, *, repo: Path, env: Mapping[str, str]) -> 
     report = output_dir / f"{run_id}.report.md"
     events = output_dir / f"{run_id}.events.jsonl"
     record["antigravity"]["reports"].append(str(report))
-    compat.save_record(record_path, record)
+    compat.save_run_record(record_path, record)
 
     def session_created(value: str) -> None:
         record["threadId"] = value
         record["antigravity"]["sessionId"] = value
-        compat.save_record(record_path, record)
+        compat.save_run_record(record_path, record)
 
     try:
         actual, reason, denied = asyncio.run(acp_turn(
@@ -382,16 +382,16 @@ def execute(args: argparse.Namespace, *, repo: Path, env: Mapping[str, str]) -> 
                                       "status": "completed" if reason == "end_turn" and denied == 0 else "blocked"})
     except KeyboardInterrupt:
         record["antigravity"].update({"status": "cancelled", "endedAt": int(time.time() * 1000)})
-        compat.save_record(record_path, record)
+        compat.save_run_record(record_path, record)
         print("ag: interrupted; inspect partial changes before retrying", file=sys.stderr)
         return 130
     except Exception as exc:
         # Always retain the gate record and partial files for recovery.
         record["antigravity"].update({"status": "failed", "error": str(exc)[:300]})
-        compat.save_record(record_path, record)
+        compat.save_run_record(record_path, record)
         raise AgError(f"ACP worker failed: {exc}; partial report: {report}") from exc
     record["antigravity"]["endedAt"] = int(time.time() * 1000)
-    compat.save_record(record_path, record)
+    compat.save_run_record(record_path, record)
     print(f"run id: {run_id}\nsession: {record['threadId']}\nstatus: {record['antigravity']['status']}\nreport: {report}")
     print(f"next: zcrew ag gate {run_id}")
     return 0 if record["antigravity"]["status"] == "completed" else 1

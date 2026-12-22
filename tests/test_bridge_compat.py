@@ -960,6 +960,7 @@ class _HookManager:
         self.controls: list[tuple] = []
         self.thread = None
         self.start_id = "run_1"
+        self.on_close = lambda: None
 
     def start(self, args):
         self.started.append(dict(args))
@@ -974,6 +975,7 @@ class _HookManager:
         return {"runId": run_id, "status": "stopping", "revision": 3}
 
     def close_run(self, run_id=None, *, thread_id=None):
+        self.on_close()
         return {"runId": run_id or "run_1", "status": "closed", "revision": 4}
 
 
@@ -1298,6 +1300,59 @@ class CurrentVerdictTests(unittest.TestCase):
         self.assertEqual(compat.current_verdict({"rounds": 3, "verdicts": [{"verdict": "accept"}]}), "accept")
 
 
+class RecordWriteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "run_1.json"
+        compat.save_record(self.path, {"runIds": ["run_1"], "verdicts": []})
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def read(self) -> dict:
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_writers_at_the_same_time_lose_nothing(self) -> None:
+        errors: list[BaseException] = []
+
+        def write(n: int) -> None:
+            try:
+                for i in range(15):
+                    compat.update_record(self.path, lambda d: d["verdicts"].append(n * 100 + i))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(n,)) for n in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(self.read()["verdicts"])), 90)
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["run_1.json"])
+
+    def test_a_worker_adapter_never_undoes_a_verdict(self) -> None:
+        old = self.read()  # what zcrew cx / ag loaded before the verdict came
+        compat.update_record(self.path, lambda d: d.update(verdicts=[{"round": 0, "verdict": "accept"}],
+                                                           lastGate={"mechanical": "PASS"}))
+        compat.save_run_record(self.path, {**old, "codex": {"endedAt": 5}})
+        saved = self.read()
+        self.assertEqual((saved["verdicts"][0]["verdict"], saved["lastGate"]["mechanical"], saved["codex"]["endedAt"]),
+                         ("accept", "PASS", 5))
+
+    def test_a_change_can_be_called_off(self) -> None:
+        self.assertIsNone(compat.update_record(self.path, lambda d: d.update(x=1) or False))
+        self.assertNotIn("x", self.read())
+
+    def test_a_dead_writers_lock_is_taken_over(self) -> None:
+        lock = self.path.with_suffix(".lock")
+        lock.write_text("")
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+        compat.update_record(self.path, lambda d: d.update(x=1))
+        self.assertEqual(self.read()["x"], 1)
+
+
 class PatchRunHooksTests(RunHookFixture):
     # These pin the v1 behaviour of the hooks; the contract v2 lint has its own tests
     # (ContractLintHookTests), so it is off here, in the user config.
@@ -1370,6 +1425,15 @@ class PatchRunHooksTests(RunHookFixture):
         compat.save_record(path, {**self.gate_record(), "verdicts": [{"round": 0, "verdict": "accept"}]})
         self.assertNotIn("gate", manager.close_run("run_1"))
         self.assertEqual(compat.current_verdict(self.gate_record()), "accept")
+
+    def test_a_round_started_while_closing_the_thread_stays_open(self) -> None:
+        manager = self.patched()
+        manager.thread = "sess_1"
+        self.run_start(manager, self.start_args())
+        path = self.root / "state" / "gate" / "run_1.json"
+        manager.on_close = lambda: compat.update_record(path, lambda d: d.update(rounds=2, runIds=["run_1", "run_2"]))
+        manager.close_run(thread_id="sess_1")
+        self.assertEqual(self.gate_record()["verdicts"], [])
 
     def test_closing_an_earlier_round_leaves_the_correction_open(self) -> None:
         manager = self.patched()

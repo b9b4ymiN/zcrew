@@ -555,10 +555,10 @@ test('a zcode correction learns its verdict from the first round\'s record', { o
   expect(reads.some(p => p.endsWith('/gate/run_2.json'))).toBe(false) // the correction has no file of its own
 })
 
-test('a run accepted and closed in one go shows the accept, and a late accept beats closed', { options: { language: 'en' }, timeoutMs: 20000 }, async ($, on) => {
+test('a run accepted and closed in one go shows the accept', { options: { language: 'en' }, timeoutMs: 20000 }, async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.env(on, { HOME: '/home/u' })
-  const verdicts: Record<string, { round: number; verdict: string }[]> = { run_1: [], run_2: [] }
+  const verdicts: Record<string, { round: number; verdict: string }[]> = { run_1: [] }
   let starts = 0
   on('tool.call', { tool: START }, () => {
     starts += 1
@@ -590,14 +590,117 @@ test('a run accepted and closed in one go shows the accept, and a late accept be
   verdicts.run_1 = [{ round: 0, verdict: 'accept' }] // `zcrew gate run_1 --accept`, then agent-close before the next tick
   await $.tool.call({ tool: 'mcp__zcode_executor__agent-close', runId: 'run_1' } as never)
   expect(await shows('accepted')).toBe(true)
-  await $.tool.call({ tool: START, prompt: CONTRACT, cwd: '/work2' } as never)
+})
+
+test('a late accept beats closed', { options: { language: 'en' }, timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  const verdicts: Record<string, { round: number; verdict: string }[]> = { run_1: [] }
+  let starts = 0
+  on('tool.call', { tool: START }, () => {
+    starts += 1
+    return { result: {}, text: JSON.stringify({ runId: `run_${starts}`, threadId: `th_${starts}`, status: 'running', revision: 1 }) }
+  })
+  on('tool.call', { tool: 'mcp__zcode_executor__agent-close' }, () => ({ result: {}, text: '{}' }))
+  on('mcp.call', ($, e) => {
+    const runId = String((e as unknown as { args?: { runId?: string } }).args?.runId ?? '')
+    return { value: { content: [{ type: 'text', text: JSON.stringify({ runId, status: 'completed', revision: 3 }) }], isError: false } } as never
+  })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '{}', stderr: '' } }) as never)
+  on('fs.read', ($, e) => {
+    const id = /gate\/(run_\d)\.json$/.exec(String((e as unknown as { path: string }).path).replace(/\\/g, '/'))?.[1]
+    return id ? { value: JSON.stringify({ runIds: [id], rounds: 1, verdicts: verdicts[id] }) } as never : { deny: 'absent' } as never
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  on('prompt.submit', ($, e) => ({ text: e.text }) as never)
+  for (const op of ['ui.status', 'ui.toast', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  const shows = async (text: string): Promise<boolean> => {
+    const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
+    const found = await pane.find({ type: 'Text', text } as never)
+    await pane.unmount()
+    return found !== undefined
+  }
+  await $.session.start({ cwd: '/work' } as never)
+  await $.tool.call({ tool: START, prompt: CONTRACT, cwd: '/work' } as never)
   await clock.advance(15_000)
-  await $.tool.call({ tool: 'mcp__zcode_executor__agent-close', runId: 'run_2' } as never)
+  await $.tool.call({ tool: 'mcp__zcode_executor__agent-close', runId: 'run_1' } as never)
   expect(await shows('closed')).toBe(true)
-  verdicts.run_1 = [] // only run_2 can bring the next "accepted"
-  verdicts.run_2 = [{ round: 0, verdict: 'closed' }, { round: 0, verdict: 'accept' }]
+  expect(await shows('accepted')).toBe(false)
+  verdicts.run_1 = [{ round: 0, verdict: 'closed' }, { round: 0, verdict: 'accept' }]
   await clock.advance(15_000)
+  expect(await shows('accepted')).toBe(true)
+})
+
+test('a failed agent-close leaves the run waiting', { options: { language: 'en' }, timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  const verdicts: Record<string, { round: number; verdict: string }[]> = { run_1: [] }
+  let starts = 0
+  on('tool.call', { tool: START }, () => {
+    starts += 1
+    return { result: {}, text: JSON.stringify({ runId: `run_${starts}`, threadId: `th_${starts}`, status: 'running', revision: 1 }) }
+  })
+  on('tool.call', { tool: 'mcp__zcode_executor__agent-close' }, () => ({ result: {}, text: 'run is still active', isError: true }) as never)
+  on('mcp.call', ($, e) => {
+    const runId = String((e as unknown as { args?: { runId?: string } }).args?.runId ?? '')
+    return { value: { content: [{ type: 'text', text: JSON.stringify({ runId, status: 'completed', revision: 3 }) }], isError: false } } as never
+  })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '{}', stderr: '' } }) as never)
+  on('fs.read', ($, e) => {
+    const id = /gate\/(run_\d)\.json$/.exec(String((e as unknown as { path: string }).path).replace(/\\/g, '/'))?.[1]
+    return id ? { value: JSON.stringify({ runIds: [id], rounds: 1, verdicts: verdicts[id] }) } as never : { deny: 'absent' } as never
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  on('prompt.submit', ($, e) => ({ text: e.text }) as never)
+  for (const op of ['ui.status', 'ui.toast', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  const shows = async (text: string): Promise<boolean> => {
+    const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
+    const found = await pane.find({ type: 'Text', text } as never)
+    await pane.unmount()
+    return found !== undefined
+  }
+  await $.session.start({ cwd: '/work' } as never)
+  await $.tool.call({ tool: START, prompt: CONTRACT, cwd: '/work' } as never)
+  await clock.advance(15_000)
+  await $.tool.call({ tool: 'mcp__zcode_executor__agent-close', runId: 'run_1' } as never)
   expect(await shows('closed')).toBe(false)
+})
+
+test('a codex run decided between two polls does not stay running', { options: { language: 'en' }, timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  let decided = false
+  on('process.run', ($, e) => {
+    const argv = (e as unknown as { argv: readonly string[] }).argv
+    // `cx status --active` leaves a decided run out: the mod never sees its end there
+    if (argv.includes('cx')) return { value: { exitCode: 0, stdout: decided ? '{"runs":[]}' : CX_FEED('running', { runId: `${CX_ID}.r2`, round: 2 }), stderr: '' } } as never
+    if (argv.includes('capacity')) return { value: { exitCode: 0, stdout: CAP_JSON(false), stderr: '' } } as never
+    return { value: { exitCode: 0, stdout: '{}', stderr: '' } } as never
+  })
+  on('fs.read', ($, e) => {
+    const verdicts = [{ round: 0, verdict: 'reject' }, ...(decided ? [{ round: 1, verdict: 'accept' }] : [])]
+    return String((e as unknown as { path: string }).path).includes(CX_ID)
+      ? { value: JSON.stringify({ runIds: [CX_ID, `${CX_ID}.r2`], rounds: 2, verdicts }) } as never : { deny: 'absent' } as never
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  on('prompt.submit', ($, e) => ({ text: e.text }) as never)
+  for (const op of ['ui.status', 'ui.toast', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  const shows = async (text: string): Promise<boolean> => {
+    const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
+    const found = await pane.find({ type: 'Text', text } as never)
+    await pane.unmount()
+    return found !== undefined
+  }
+  await $.session.start({ cwd: '/work' } as never)
+  await clock.advance(15_000)
+  expect(await shows('sent back')).toBe(false) // the reject was round 1's
+  expect(await shows('accepted')).toBe(false)
+  decided = true
+  await clock.advance(15_000)
+  expect(await shows('accepted')).toBe(true)
 })
 
 test('the codex feed is polled in the session folder', { timeoutMs: 20000 }, async ($, on) => {

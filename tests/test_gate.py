@@ -763,7 +763,7 @@ class ReuseGateResultTests(RepoFixture):
         data["rounds"] = 2
         data["runIds"].append("run_2")
         compat.save_record(compat.state_dir(self.env) / "run_1.json", data)
-        self.call(no_verify=False, accept="ok")
+        self.call(ident="run_2", no_verify=False, accept="ok")
         self.assertEqual(self.runs(), 2)
 
     def test_a_failed_result_is_retried_unless_overridden(self) -> None:
@@ -804,11 +804,82 @@ class ReuseGateResultTests(RepoFixture):
         self.call(no_verify=False, accept="ok")
         self.assertEqual(self.runs(), 2)
 
+    def same_code(self, change) -> bool:
+        """Whether a change leaves the fingerprint as it was (None never counts as the same)."""
+        before = gate.code_fingerprint(self.saved(), str(self.repo), None)
+        self.assertIsNotNone(before)
+        change()
+        return gate.code_fingerprint(self.saved(), str(self.repo), None) == before
+
+    def test_changes_the_plain_diff_hides_are_seen(self) -> None:
+        hero = self.repo / "src/hero/Hero.ts"
+        kept = hero.read_bytes()
+
+        def stage_other_content() -> None:
+            stat = hero.stat()
+            hero.write_bytes(b"staged only\n")
+            self.git("add", "src/hero/Hero.ts")
+            hero.write_bytes(kept)
+            os.utime(hero, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        self.assertFalse(self.same_code(stage_other_content))
+        self.git("update-index", "--assume-unchanged", "package.json")
+        self.assertFalse(self.same_code(lambda: self.write("package.json", '{"hidden": true}\n')))
+        self.git("config", "core.autocrlf", "true")
+        test_file = self.repo / "src/hero/Hero.test.ts"
+        text = test_file.read_bytes().replace(b"\r\n", b"\n")
+        self.assertFalse(self.same_code(lambda: test_file.write_bytes(text.replace(b"\n", b"\r\n") + b"")))
+
+    def test_what_cannot_be_read_whole_is_never_reused(self) -> None:
+        nested = self.repo / "vendor"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        subprocess.run(["git", "-C", str(nested), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        self.assertIsNone(gate.code_fingerprint(self.saved(), str(self.repo), None))  # untracked checkout
+        self.git("add", "vendor")
+        self.assertIsNone(gate.code_fingerprint(self.saved(), str(self.repo), None))  # tracked as a submodule
+
+    def test_code_changed_while_deciding_records_nothing(self) -> None:
+        self.call(no_verify=False)
+        real = gate.build_report
+
+        def edit_meanwhile(*args: object, **kw: object) -> dict:
+            report = real(*args, **kw)
+            self.write("src/hero/Hero.ts", "export const hero = 9\n")
+            return report
+
+        gate.build_report = edit_meanwhile
+        try:
+            code, _ = self.call(no_verify=False, accept="ok")
+        finally:
+            gate.build_report = real
+        self.assertEqual((code, self.saved()["verdicts"]), (2, []))
+
+    def test_an_earlier_run_id_does_not_settle_the_correction(self) -> None:
+        compat.update_record(compat.state_dir(self.env) / "run_1.json",
+                             lambda d: d.update(rounds=2, runIds=["run_1", "run_9"]))
+        self.assertEqual(self.call(accept="ok")[0], 2)
+        self.assertEqual(self.saved()["verdicts"], [])
+        self.assertEqual(self.call(ident="run_9", accept="ok")[0], 0)
+        self.assertEqual(self.saved()["verdicts"][0]["round"], 1)
+
+    def test_self_check_never_records_a_verdict(self) -> None:
+        self.assertEqual(self.call(self_check=True, accept="ok")[0], 2)
+        self.assertEqual(self.saved()["verdicts"], [])
+
     def test_a_verdict_recorded_while_a_gate_runs_survives(self) -> None:
         path = compat.state_dir(self.env) / "run_1.json"
-        stale = self.saved()  # a slow gate read the record before the verdict came
-        self.call(no_verify=True, reject="wrong")
-        gate.store_last_gate(path, stale, {"round": 0, "run": "run_1", "mechanical": "PASS"})
+        real = gate.build_report
+
+        def slow_gate(*args: object, **kw: object) -> dict:
+            gate.build_report = real
+            self.call(no_verify=True, reject="wrong")  # decided while the first gate still works
+            return real(*args, **kw)
+
+        gate.build_report = slow_gate
+        self.call(no_verify=False)
+        self.assertEqual([v["verdict"] for v in self.saved()["verdicts"]], ["reject"])
+        gate.store_last_gate(path, {"round": 0, "run": "run_1", "mechanical": "PASS"})
         self.assertEqual([v["verdict"] for v in self.saved()["verdicts"]], ["reject"])
         self.assertEqual(self.saved()["lastGate"]["mechanical"], "PASS")
 

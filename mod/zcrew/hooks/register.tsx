@@ -465,11 +465,13 @@ async function tick($: EngineInterface): Promise<void> {
     if (codexDue(await allRuns($), now)) await pollCodex($, now)
     const board = await allRuns($)
     for (const run of board) {
-      if (isActive(run) || (run.verdict && run.verdict !== 'closed')) continue // an accept can still follow a close
+      // An accept can still follow a close. A Codex run decided between two polls leaves the feed before
+      // the mod saw its end, so its record is read while the card still says running.
+      if ((isActive(run) && run.worker !== 'codex') || (run.verdict && run.verdict !== 'closed')) continue
       // recorded by `zcrew gate --accept/--reject` (agent-close writes `closed`): every round of a thread reads
       // the thread's one record, and only its own round's verdict settles it
       const verdict = await readVerdict($, recordIdOf(run, board), run.runId)
-      if (verdict && verdict !== run.verdict) await patch($, run.runId, { verdict })
+      if (verdict && verdict !== run.verdict) await patch($, run.runId, { verdict, ...(isActive(run) ? { status: 'completed', endedAt: now } : {}) })
     }
     await nudge($, now)
     if ((await allRuns($)).some(isActive)) await readCap($)
@@ -604,7 +606,7 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'mcp__zcode_executor__agent-close' }, async ($, e, next) => {
     const ran = await next(e)
     const runId = String((e as unknown as Record<string, unknown>).runId ?? '')
-    if (runId) await markClosed($, runId)
+    if (runId && ran.deny === undefined && !ran.isError) await markClosed($, runId)
     return ran
   }).catch(($, e, next) => next(e))
 

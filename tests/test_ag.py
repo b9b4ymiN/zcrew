@@ -59,6 +59,8 @@ class FakeCompat:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data), encoding='utf-8')
 
+    save_run_record = save_record
+
     def parse_contract(self, text):
         return {'missing': [], 'scope': ['unit.py'], 'do_not': [], 'verify': [], 'sections': {}}
 

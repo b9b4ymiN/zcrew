@@ -36,6 +36,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -314,32 +315,47 @@ def changed_files(cwd: str, base: str, dirty: list[str], run: Runner = subproces
 def code_fingerprint(data: Mapping[str, Any], cwd: str, base: str | None,
                      run: Runner = subprocess.run) -> str | None:
     """A hash of everything a gate result depends on: the contract, the round, HEAD, the
-    uncommitted diff and the content of new files. None when it cannot be read whole, and
-    then no result is reused. Files git ignores are not covered."""
+    index, the uncommitted diff, size and time of every tracked file and the content of new
+    ones. None when something cannot be read whole (a submodule, a nested checkout, a link to
+    a folder); then no result is reused. A needless None or change only costs a VERIFY run,
+    so doubt goes that way. Files git ignores are the one thing not covered."""
     digest = hashlib.sha256()
+    root = Path(cwd)
     try:
+        rev = _git(cwd, "rev-parse", base, run=run).strip() if base else None  # a branch name can move
         digest.update(json.dumps(
-            [data.get("contract"), data.get("rounds"), data.get("runIds"), data.get("base"), data.get("dirty"), base],
+            [data.get("contract"), data.get("rounds"), data.get("runIds"), data.get("base"), data.get("dirty"), rev],
             sort_keys=True).encode())
         digest.update(_git(cwd, "rev-parse", "HEAD", run=run).encode())
-        diff = subprocess.run(["git", "-C", cwd, "diff", "--binary", "--no-ext-diff", "HEAD"],
-                              capture_output=True, timeout=60, check=False)
-        if diff.returncode != 0:
-            return None
-        digest.update(diff.stdout)
-        root = Path(cwd)
-        for rel in sorted(p for p in _git(cwd, "ls-files", "-z", "--others", "--exclude-standard", run=run).split("\0") if p):
-            digest.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
+        for args in (["ls-files", "-s", "-z"], ["diff", "--binary", "--no-ext-diff", "HEAD"]):
+            done = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=60, check=False)
+            if done.returncode != 0:
+                return None
+            digest.update(done.stdout)
+        # git's diff hides assume-unchanged files, line-ending changes and what a link points to
+        for rel in filter(None, _ls_files(cwd)):
             path = root / rel
-            if path.is_symlink():
-                digest.update(os.readlink(path).encode())
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                digest.update(f"\0{rel}\0gone".encode("utf-8", "surrogateescape"))
                 continue
-            with open(path, "rb") as handle:
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            digest.update(f"\0{rel}\0{info.st_size} {info.st_mtime_ns} {info.st_mode}".encode("utf-8", "surrogateescape"))
+        for rel in filter(None, _ls_files(cwd, "--others", "--exclude-standard")):
+            digest.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
+            with open(root / rel, "rb") as handle:  # a nested checkout is a folder here: OSError
                 while chunk := handle.read(1 << 20):
                     digest.update(chunk)
     except (GateError, OSError, subprocess.SubprocessError, TypeError, ValueError):
         return None
     return digest.hexdigest()
+
+
+def _ls_files(cwd: str, *args: str) -> list[str]:
+    done = subprocess.run(["git", "-C", cwd, "ls-files", "-z", *args], capture_output=True, timeout=60, check=True)
+    return sorted(set(os.fsdecode(done.stdout).split("\0")))
 
 
 def reusable_result(data: Mapping[str, Any], fingerprint: str | None, now_ms: int) -> dict[str, Any] | None:
@@ -892,41 +908,44 @@ def render(report: dict[str, Any]) -> str:
 # --- verdict --------------------------------------------------------------------------
 
 
-def reread(path: Path, data: dict[str, Any]) -> dict[str, Any]:
-    """The record as it is now. A gate runs for minutes: writing back what it read at its
-    start would drop a verdict or a round recorded meanwhile."""
-    return _compat()._read_json(path) or data
-
-
-def store_last_gate(path: Path, data: dict[str, Any], report: Mapping[str, Any], code: str | None = None) -> None:
+def store_last_gate(path: Path, report: Mapping[str, Any], code: str | None = None) -> None:
     """Keep the latest gate result in the record, so ``zcrew contract`` and the mod's
     contract viewer show each criterion's verdict without running the gate again.
     ``code`` is the fingerprint of the code VERIFY ran on, when it did not change meanwhile."""
-    data = reread(path, data)
-    data["lastGate"] = {
+    last = {
         "at": int(time.time() * 1000), "round": report.get("round", 0), "run": report.get("run"),
         "mechanical": report.get("mechanical"), "verdict": report.get("verdict"),
         "dod": report.get("dod"), "acceptance": report.get("acceptance") or [],
     }
     if code and isinstance(report.get("verify_checks"), list):
-        data["lastGate"].update(code=code, verify=report["verify_checks"])
+        last.update(code=code, verify=report["verify_checks"])
     try:
-        _compat().save_record(path, data)
-    except OSError:
+        _compat().update_record(path, lambda data: data.update(lastGate=last))
+    except (OSError, ValueError):
         pass  # the record is a convenience copy; the report itself is already out
 
 
-def record_verdict(path: Path, data: dict[str, Any], verdict: str, note: str, mechanical: str,
+def record_verdict(path: Path, rnd: int, verdict: str, note: str, mechanical: str,
                    override: str | None) -> None:
     entry: dict[str, Any] = {  # the round that was judged, even if another one started since
-        "at": int(time.time() * 1000), "round": max(0, int(data.get("rounds", 1)) - 1),
+        "at": int(time.time() * 1000), "round": rnd,
         "verdict": verdict, "mechanical": mechanical, "note": note,
     }
     if override:
         entry["override"] = override
-    data = reread(path, data)
-    data.setdefault("verdicts", []).append(entry)
-    _compat().save_record(path, data)
+    try:
+        _compat().update_record(path, lambda data: data.setdefault("verdicts", []).append(entry))
+    except (OSError, ValueError) as exc:
+        raise GateError(f"the verdict was NOT recorded, run the command again: {exc}") from exc
+
+
+def refuse_earlier_run(data: Mapping[str, Any], ident: str | None) -> None:
+    """Every round shares one record, so deciding on run 1 by its id would settle the correction.
+    A Codex base id is a prefix of its rounds' ids and keeps meaning the latest one."""
+    ids = [str(r) for r in data.get("runIds") or []]
+    if ident in ids[:-1] and not ids[-1].startswith(str(ident)):
+        raise GateError(f"{ident} is round {ids.index(str(ident)) + 1} of a thread now at round {len(ids)}; "
+                        f"to decide on the latest round use {ids[-1]}")
 
 
 def run(args: Any, *, env: Mapping[str, str] | None = None, out: Any = None, runner: Runner = subprocess.run) -> int:
@@ -934,8 +953,12 @@ def run(args: Any, *, env: Mapping[str, str] | None = None, out: Any = None, run
     out = sys.stdout if out is None else out
     cwd = os.getcwd()
     try:
-        path, data = resolve_record(env, args.ident, cwd)
         deciding = args.accept is not None or args.reject is not None
+        if deciding and args.self_check:
+            raise GateError("--self records nothing; leave it out to --accept or --reject")
+        path, data = resolve_record(env, args.ident, cwd)
+        if deciding:
+            refuse_earlier_run(data, args.ident)
         work_dir, base = data.get("cwd") or cwd, getattr(args, "base", None)
         code = code_fingerprint(data, work_dir, base, runner)
         known = reusable_result(data, code, int(time.time() * 1000))
@@ -953,7 +976,7 @@ def run(args: Any, *, env: Mapping[str, str] | None = None, out: Any = None, run
         if not args.self_check and reuse is None and not (known and args.no_verify):
             unchanged = not args.no_verify and code is not None \
                 and code_fingerprint(data, work_dir, base, runner) == code
-            store_last_gate(path, data, report, code if unchanged else None)
+            store_last_gate(path, report, code if unchanged else None)
         report.pop("verify_checks", None)  # kept in the record only; "checks" already lists them
         if deciding:
             verdict = "accept" if args.accept is not None else "reject"
@@ -962,7 +985,9 @@ def run(args: Any, *, env: Mapping[str, str] | None = None, out: Any = None, run
             if verdict == "accept" and report.get("verdict") == "INCONCLUSIVE" and not args.override:
                 raise GateError("some acceptance criteria are INCONCLUSIVE (their proof could not run); make the proof "
                                 "runnable, or accept anyway with --override \"reason\"")
-            record_verdict(path, data, verdict, (args.accept if verdict == "accept" else args.reject) or "",
+            if reuse is not None and code_fingerprint(data, work_dir, base, runner) != code:
+                raise GateError("the code changed while deciding; look at the change and run the command again")
+            record_verdict(path, report["round"], verdict, (args.accept if verdict == "accept" else args.reject) or "",
                            report["mechanical"], args.override)
             report["recorded"] = verdict
     except GateError as exc:
