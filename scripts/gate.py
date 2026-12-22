@@ -20,7 +20,8 @@ what a program can check, so the reviewer only spends judgment on the rest:
 
 The verdict is MECHANICAL: PASS / FAIL. Acceptance criteria written as plain
 text are listed under JUDGMENT for the reviewer. ``--accept`` / ``--reject``
-record the reviewer's decision (and bump nothing else); ``--self`` is the same
+record the reviewer's decision (and bump nothing else), taking over the VERIFY
+results of the last gate when the code has not changed since; ``--self`` is the same
 check without recording, for the worker to run before it reports.
 
 Read-only for the repository: it runs git read commands and the VERIFY commands
@@ -30,6 +31,7 @@ the contract names, and writes only its own record and logs.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -49,6 +51,9 @@ DEFAULT_VERIFY_TIMEOUT = 900
 QUEUE_WAIT_SECONDS = 900
 QUEUE_STALE_SECONDS = 2 * 3600
 QUEUE_POLL_SECONDS = 2.0
+# --accept/--reject may use the last gate's VERIFY results instead of running the same
+# commands on the same code again, but not for longer than this
+REUSE_MAX_AGE_MS = 24 * 3600 * 1000
 LINE_CLIP = 160
 FAIL_LINES = 6
 TEST_PATH_RE = re.compile(
@@ -304,6 +309,47 @@ def changed_files(cwd: str, base: str, dirty: list[str], run: Runner = subproces
         if path.strip() and _norm(path) not in skip:
             seen[_norm(path)] = None
     return sorted(seen)
+
+
+def code_fingerprint(data: Mapping[str, Any], cwd: str, base: str | None,
+                     run: Runner = subprocess.run) -> str | None:
+    """A hash of everything a gate result depends on: the contract, the round, HEAD, the
+    uncommitted diff and the content of new files. None when it cannot be read whole, and
+    then no result is reused. Files git ignores are not covered."""
+    digest = hashlib.sha256()
+    try:
+        digest.update(json.dumps(
+            [data.get("contract"), data.get("rounds"), data.get("runIds"), data.get("base"), data.get("dirty"), base],
+            sort_keys=True).encode())
+        digest.update(_git(cwd, "rev-parse", "HEAD", run=run).encode())
+        diff = subprocess.run(["git", "-C", cwd, "diff", "--binary", "--no-ext-diff", "HEAD"],
+                              capture_output=True, timeout=60, check=False)
+        if diff.returncode != 0:
+            return None
+        digest.update(diff.stdout)
+        root = Path(cwd)
+        for rel in sorted(p for p in _git(cwd, "ls-files", "-z", "--others", "--exclude-standard", run=run).split("\0") if p):
+            digest.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
+            path = root / rel
+            if path.is_symlink():
+                digest.update(os.readlink(path).encode())
+                continue
+            with open(path, "rb") as handle:
+                while chunk := handle.read(1 << 20):
+                    digest.update(chunk)
+    except (GateError, OSError, subprocess.SubprocessError, TypeError, ValueError):
+        return None
+    return digest.hexdigest()
+
+
+def reusable_result(data: Mapping[str, Any], fingerprint: str | None, now_ms: int) -> dict[str, Any] | None:
+    """The record's last gate when it ran VERIFY on exactly this code, else None."""
+    last = data.get("lastGate")
+    if not fingerprint or not isinstance(last, dict) or last.get("code") != fingerprint:
+        return None
+    if not isinstance(last.get("verify"), list) or not 0 <= now_ms - int(last.get("at") or 0) <= REUSE_MAX_AGE_MS:
+        return None
+    return last
 
 
 # --- checks ---------------------------------------------------------------------------
@@ -692,8 +738,10 @@ def build_report(
     data: dict[str, Any], *, cwd: str, env: Mapping[str, str], verify: bool, self_check: bool,
     timeout: int, run: Runner = subprocess.run, log_dir: Path | None = None,
     queue_wait: float = QUEUE_WAIT_SECONDS, base_override: str | None = None,
-    activity_reader: Callable[[str], list[Any]] | None = None,
+    activity_reader: Callable[[str], list[Any]] | None = None, reuse: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """``reuse`` is a ``lastGate`` of this very code (see reusable_result): its VERIFY
+    results and criteria are taken over and nothing is run again."""
     contract = data.get("contract") or {}
     compat = _compat()
     # records written before is_verify_command filtering still carry file names as commands
@@ -727,7 +775,11 @@ def build_report(
     logs = log_dir or (Path(tempfile.gettempdir()) / "zcrew-gate")
     proof_checks: list[dict[str, Any]] = []
     acceptance: list[dict[str, Any]] = []
-    if verify:
+    ran = len(checks)
+    if reuse is not None:
+        checks.extend(dict(item) for item in reuse["verify"])
+        acceptance = [dict(ac) for ac in reuse.get("acceptance") or []]
+    elif verify:
         lock = compat.state_dir(env) / "verify.lock"
         needs_queue = bool(commands) or any(ac.get("commands") for ac in criteria)
         with verify_queue(lock, queue_wait if needs_queue else 0) as queue:
@@ -741,6 +793,7 @@ def build_report(
         acceptance = evaluate_acceptance(criteria, checks, outputs, cwd=work_dir, verify=False,
                                          version=version, run=run)
     checks.extend(proof_checks)
+    verify_checks = checks[ran:]
     failed_ac = [ac for ac in acceptance if ac["status"] == "FAIL"]
     if failed_ac:
         checks.append(check("acceptance", "FAIL", f"{len(failed_ac)} of {len(acceptance)} acceptance criteria failed",
@@ -773,6 +826,10 @@ def build_report(
         "verdict": "ISSUES" if failed else ("INCONCLUSIVE" if any(ac["status"] == "INCONCLUSIVE" for ac in acceptance)
                                             else "PASS"),
     }
+    if reuse is not None:
+        report["reused_from"] = reuse.get("at")
+    elif verify:
+        report["verify_checks"] = verify_checks
     if failed and not self_check:
         thread_cap = compat.MAX_CORRECTIONS_PER_THREAD \
             if compat.effective_setting(work_dir, "contractLint", env) != "off" else None
@@ -798,6 +855,9 @@ def render(report: dict[str, Any]) -> str:
         out.extend(f"         {ln}" for ln in item["lines"])
     if report["dirty_excluded"]:
         out.append(f"note: {report['dirty_excluded']} file(s) were already modified before the worker started and are left out")
+    if report.get("reused_from"):
+        at = time.strftime("%H:%M", time.localtime(report["reused_from"] / 1000))
+        out.append(f"note: VERIFY not run again: these are the results of {at}, on exactly this code")
     queue = report.get("queue") or {}
     if queue.get("waited", 0) >= 1:
         how = "then ran" if queue.get("held") else "then ran without the queue"
@@ -832,14 +892,24 @@ def render(report: dict[str, Any]) -> str:
 # --- verdict --------------------------------------------------------------------------
 
 
-def store_last_gate(path: Path, data: dict[str, Any], report: Mapping[str, Any]) -> None:
+def reread(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    """The record as it is now. A gate runs for minutes: writing back what it read at its
+    start would drop a verdict or a round recorded meanwhile."""
+    return _compat()._read_json(path) or data
+
+
+def store_last_gate(path: Path, data: dict[str, Any], report: Mapping[str, Any], code: str | None = None) -> None:
     """Keep the latest gate result in the record, so ``zcrew contract`` and the mod's
-    contract viewer show each criterion's verdict without running the gate again."""
+    contract viewer show each criterion's verdict without running the gate again.
+    ``code`` is the fingerprint of the code VERIFY ran on, when it did not change meanwhile."""
+    data = reread(path, data)
     data["lastGate"] = {
         "at": int(time.time() * 1000), "round": report.get("round", 0), "run": report.get("run"),
         "mechanical": report.get("mechanical"), "verdict": report.get("verdict"),
         "dod": report.get("dod"), "acceptance": report.get("acceptance") or [],
     }
+    if code and isinstance(report.get("verify_checks"), list):
+        data["lastGate"].update(code=code, verify=report["verify_checks"])
     try:
         _compat().save_record(path, data)
     except OSError:
@@ -848,12 +918,13 @@ def store_last_gate(path: Path, data: dict[str, Any], report: Mapping[str, Any])
 
 def record_verdict(path: Path, data: dict[str, Any], verdict: str, note: str, mechanical: str,
                    override: str | None) -> None:
-    entry: dict[str, Any] = {
+    entry: dict[str, Any] = {  # the round that was judged, even if another one started since
         "at": int(time.time() * 1000), "round": max(0, int(data.get("rounds", 1)) - 1),
         "verdict": verdict, "mechanical": mechanical, "note": note,
     }
     if override:
         entry["override"] = override
+    data = reread(path, data)
     data.setdefault("verdicts", []).append(entry)
     _compat().save_record(path, data)
 
@@ -864,15 +935,27 @@ def run(args: Any, *, env: Mapping[str, str] | None = None, out: Any = None, run
     cwd = os.getcwd()
     try:
         path, data = resolve_record(env, args.ident, cwd)
+        deciding = args.accept is not None or args.reject is not None
+        work_dir, base = data.get("cwd") or cwd, getattr(args, "base", None)
+        code = code_fingerprint(data, work_dir, base, runner)
+        known = reusable_result(data, code, int(time.time() * 1000))
+        # a decision takes the results over; a failed one is tried again (the machine may have been
+        # the problem) unless the commander overrides or rejects anyway
+        reuse = known if known and deciding and (
+            args.no_verify or args.reject is not None or args.override or known.get("verdict") == "PASS") else None
         report = build_report(
             data, cwd=cwd, env=env, verify=not args.no_verify, self_check=args.self_check,
             timeout=args.verify_timeout, run=runner,
             queue_wait=0 if getattr(args, "no_queue", False) else QUEUE_WAIT_SECONDS,
-            base_override=getattr(args, "base", None),
+            base_override=base, reuse=reuse,
         )
-        if not args.self_check:
-            store_last_gate(path, data, report)
-        if args.accept is not None or args.reject is not None:
+        # results of this very code are not replaced by a look that ran nothing
+        if not args.self_check and reuse is None and not (known and args.no_verify):
+            unchanged = not args.no_verify and code is not None \
+                and code_fingerprint(data, work_dir, base, runner) == code
+            store_last_gate(path, data, report, code if unchanged else None)
+        report.pop("verify_checks", None)  # kept in the record only; "checks" already lists them
+        if deciding:
             verdict = "accept" if args.accept is not None else "reject"
             if verdict == "accept" and report["mechanical"] == "FAIL" and not args.override:
                 raise GateError("the mechanical check FAILED; fix it, or accept anyway with --override \"reason\"")

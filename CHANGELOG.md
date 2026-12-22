@@ -2,6 +2,19 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
+## Unreleased
+
+### Changed
+
+- **`zcrew gate RUN --accept` no longer runs the same VERIFY twice.** When the code, the contract and the round are the same as in the last gate (at most 24 hours ago), the decision takes its results over and says so. Changed code is checked again; a failed result is tried again unless you override or reject; a plain `zcrew gate RUN` always runs everything. Files git ignores do not count as a change.
+- **`agent-close` on a run nobody decided is recorded as `closed`** in the gate record: closed, not accepted. A later `--accept` still counts.
+
+### Fixed
+
+- **`--no-verify` made proven criteria INCONCLUSIVE** and so blocked the accept after a full gate. It keeps the proven result now.
+- **A verdict could be lost** when it was recorded while another gate of the same run was still working: the slow gate wrote its old copy of the record back.
+- **A Codex correction after a reject disappeared** from the mod's feed and from the Codex Stop hook, because the reject of the earlier round counted for it.
+
 ## 0.18.0 — 2026-12-22
 
 The zcrew mod (0.9.0) no longer leaves finished runs hanging at "รอ Claude ตัดสิน", shows useful numbers while idle, and draws symbols Windows terminals can show. The repo gets CI on Windows and Ubuntu, and Python 3.11 is now required.

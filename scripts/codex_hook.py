@@ -292,7 +292,7 @@ def current_runs(cwd: str, env: Mapping[str, str], now_ms: int, cache: dict[str,
     records = []
     for path in compat.record_files(env):
         data = compat._read_json(path)
-        if not data or data.get("verdicts") or now_ms - int(data.get("startedAt") or 0) > RECORD_MAX_AGE_MS:
+        if not data or compat.current_verdict(data) or now_ms - int(data.get("startedAt") or 0) > RECORD_MAX_AGE_MS:
             continue
         if not is_zcode_record(data):
             continue  # a Codex worker's record has no ZCode session: following it only queues or steals one

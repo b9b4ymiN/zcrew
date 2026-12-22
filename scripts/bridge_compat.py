@@ -38,7 +38,7 @@ Run hooks (``patch_run_hooks``) add two things around agent-start/agent-close:
 - Gate (mode ``gateMode``: ``warn`` or ``off``): the first agent-start of a thread
   records its worker contract (SCOPE, DO NOT, VERIFY, ...) and the git state to
   ~/.zcode-commander/gate/ for ``zcrew gate``; the result carries ``gate`` hints,
-  and agent-close warns while no gate verdict exists. Nothing is blocked.
+  and agent-close records "closed" (and warns) while the round has no gate verdict. Nothing is blocked.
 Set ZCODE_COMMANDER_RUN_HOOKS=off to disable both.
 
 Worker slots (``patch_worker_slots``) cap running workers machine-wide, across
@@ -1173,6 +1173,28 @@ def save_record(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def current_verdict(data: Mapping[str, Any]) -> str | None:
+    """The verdict of the record's last round, or None while that round waits for one.
+
+    Every round of a thread shares one record: the ``reject`` that led to a correction
+    says nothing about the correction. An entry without a ``round`` counts as current.
+    """
+    last_round = max(0, int(data.get("rounds") or 1) - 1)
+    for entry in reversed(data.get("verdicts") or []):
+        if isinstance(entry, dict) and entry.get("verdict") and entry.get("round", last_round) == last_round:
+            return str(entry["verdict"])
+    return None
+
+
+def record_closed(path: Path, data: dict) -> None:
+    """agent-close on a round nobody decided: it was dropped, not accepted."""
+    data.setdefault("verdicts", []).append({
+        "at": int(time.time() * 1000), "round": max(0, int(data.get("rounds") or 1) - 1),
+        "verdict": "closed", "mechanical": None, "note": "closed without a verdict",
+    })
+    save_record(path, data)
+
+
 def note_snapshot(result: Any, env: Mapping[str, str]) -> None:
     """Remember a run's thread id as soon as any snapshot shows it."""
     if not is_run_snapshot(result) or not result.get("threadId"):
@@ -1400,6 +1422,12 @@ def patch_run_hooks(cls: Any, env: Mapping[str, str]) -> None:
                 hint: dict[str, Any] = {}
                 if mode != "off":
                     hint["verify"] = "before accepting, run: zcrew gate %s" % result["runId"]
+                    try:  # the thread's record is named after its first run: the mod reads verdicts there
+                        found = find_record(env, run_id=result["runId"])
+                        if found:
+                            hint["record"] = found[0].stem
+                    except Exception:  # noqa: BLE001
+                        pass
                 warnings += timebox.warnings if timebox else []
                 if warnings:
                     hint["warnings"] = warnings
@@ -1411,12 +1439,15 @@ def patch_run_hooks(cls: Any, env: Mapping[str, str]) -> None:
     def close_run(self: Any, run_id: Any = None, *, thread_id: Any = None) -> Any:
         result = original_close(self, run_id, thread_id=thread_id)
         try:
-            found = find_record(env, thread_id=thread_id, run_id=run_id)
-            if found and effective_setting(found[1].get("cwd"), "gateMode", env) != "off" \
-                    and not found[1].get("verdicts") and isinstance(result, dict):
+            found = find_record(env, thread_id=None if run_id else thread_id, run_id=run_id)
+            # closing an earlier round's run says nothing about the correction that followed it
+            is_last = bool(found) and (not run_id or (found[1].get("runIds") or [None])[-1] == run_id)
+            if found and is_last and effective_setting(found[1].get("cwd"), "gateMode", env) != "off" \
+                    and current_verdict(found[1]) is None and isinstance(result, dict):
+                record_closed(*found)
                 result = {**result, "gate": {"warnings": [
-                    "no gate verdict recorded for this run; run: zcrew gate %s, then --accept or --reject"
-                    % (run_id or thread_id)]}}
+                    "no gate verdict recorded for this run, so it is recorded as closed, not accepted; if you "
+                    "accepted it, run: zcrew gate %s --accept \"...\"" % (run_id or thread_id)]}}
         except Exception:  # noqa: BLE001
             pass
         return result

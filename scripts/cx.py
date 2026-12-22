@@ -345,9 +345,6 @@ def contract_title(text: Any) -> str:
 def status_entry(record: Mapping[str, Any], status: str) -> dict[str, Any]:
     meta = record.get("codex") or {}
     reports = meta.get("reportPaths") or []
-    verdicts = record.get("verdicts") or []
-    last = verdicts[-1] if verdicts else None
-    verdict = last.get("verdict") if isinstance(last, dict) else last
     return {
         "runId": (record.get("runIds") or [None])[-1],
         "worker": "codex",
@@ -361,15 +358,15 @@ def status_entry(record: Mapping[str, Any], status: str) -> dict[str, Any]:
         "endedAt": meta.get("endedAt"),
         "round": record.get("rounds"),
         "report": reports[-1] if reports else None,
-        "verdict": verdict if isinstance(verdict, str) and verdict else None,
+        "verdict": load_sibling("bridge_compat").current_verdict(record),
         "warning": meta.get("warning"),
     }
 
 
 def is_active(record: Mapping[str, Any], now: int) -> bool:
-    """--active keeps unverdicted runs from the last day, ended ones included:
+    """--active keeps runs whose last round has no verdict from the last day, ended ones included:
     the mod needs to see a run's end exactly once."""
-    if record.get("verdicts"):
+    if load_sibling("bridge_compat").current_verdict(record):
         return False
     started = record.get("startedAt")
     return (isinstance(started, int) and not isinstance(started, bool)
