@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import ntpath
 import os
 import subprocess
 import sys
@@ -154,7 +155,8 @@ def uninstall_args(uninstall_ps1: Path, keep_config: bool, env: Mapping[str, str
 
 
 def _norm_entry(entry: str) -> str:
-    value = os.path.expandvars(entry.strip().strip('"').strip())
+    # ntpath, not os.path: these are Windows PATH strings (%VAR%) on every platform the tests run on
+    value = ntpath.expandvars(entry.strip().strip('"').strip())
     value = value.replace("/", "\\").rstrip("\\")
     return value.casefold()
 
