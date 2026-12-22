@@ -38,7 +38,7 @@ Run hooks (``patch_run_hooks``) add two things around agent-start/agent-close:
 - Gate (mode ``gateMode``: ``warn`` or ``off``): the first agent-start of a thread
   records its worker contract (SCOPE, DO NOT, VERIFY, ...) and the git state to
   ~/.zcode-commander/gate/ for ``zcrew gate``; the result carries ``gate`` hints,
-  and agent-close warns while no gate verdict exists. Nothing is blocked.
+  and agent-close records "closed" (and warns) while the round has no gate verdict. Nothing is blocked.
 Set ZCODE_COMMANDER_RUN_HOOKS=off to disable both.
 
 Worker slots (``patch_worker_slots``) cap running workers machine-wide, across
@@ -51,6 +51,7 @@ queued. Set ZCODE_COMMANDER_WORKER_SLOTS=off to disable.
 from __future__ import annotations
 
 import calendar
+import contextlib
 import hashlib
 import json
 import os
@@ -61,7 +62,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple
+from typing import Any, Callable, Iterator, Mapping, NamedTuple
 
 BUILTIN_PROVIDER_ENV = "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"
 UPDATE_ACCOUNT_METHOD = "provider/updateAccountConfig"
@@ -854,7 +855,7 @@ def parse_timebox(prompt: str) -> int | None:
 EXECUTABLE_SUFFIXES = (".sh", ".cmd", ".bat", ".ps1", ".exe")
 POSIX_ONLY_WORDS = frozenset(
     {"rm", "cp", "mv", "test", "[", "touch", "export", "sed", "head", "tail",
-     "grep", "cat", "ls", "mkdir", "which"}
+     "grep", "cat", "ls", "mkdir", "which", "sh", "bash"}
 )
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -1166,11 +1167,119 @@ def find_record(env: Mapping[str, str], *, thread_id: str | None = None,
     return None
 
 
-def save_record(path: Path, data: dict) -> None:
+# Several processes write one record: the bridge, the mod's gate, the commander's
+# gate, zcrew cx / ag. A write holds the lock for milliseconds, never during a VERIFY.
+# It is an OS file lock, so it goes away with a writer that dies and is never taken over.
+RECORD_LOCK_WAIT_SECONDS = 5.0
+_RECORD_POLL_SECONDS = 0.01
+
+
+def _try_lock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+@contextlib.contextmanager
+def record_lock(path: Path) -> Iterator[None]:
+    """Hold the lock of the record folder; OSError when another writer keeps it too long.
+    The empty ``records.lock`` stays: deleting it would let two writers lock two files."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd = os.open(path.parent / "records.lock", os.O_CREAT | os.O_RDWR)
+    try:
+        deadline = time.monotonic() + RECORD_LOCK_WAIT_SECONDS
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise OSError("the gate record %s is locked by another writer" % path.name)
+            time.sleep(_RECORD_POLL_SECONDS)
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def _retry_busy(action: Callable[[], Any]) -> Any:
+    """On Windows a file someone reads or scans right now refuses a replace: try again for a while."""
+    deadline = time.monotonic() + RECORD_LOCK_WAIT_SECONDS / 2
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(_RECORD_POLL_SECONDS)
+
+
+def _write_record(path: Path, data: dict) -> None:
+    tmp = path.with_name("%s.%s.tmp" % (path.stem, os.urandom(6).hex()))
+    try:
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        _retry_busy(lambda: os.replace(tmp, path))
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def save_record(path: Path, data: dict) -> None:
+    """Write a whole record: for a new one. An existing one is changed with update_record."""
+    with record_lock(path):
+        _write_record(path, data)
+
+
+def update_record(path: Path, change: Callable[[dict], Any]) -> dict | None:
+    """Apply ``change`` to the record as it is on disk now, under the lock, and return it.
+    ``change`` returning False calls the write off (then None is returned)."""
+    with record_lock(path):
+        data = json.loads(_retry_busy(lambda: path.read_text(encoding="utf-8-sig")))
+        if change(data) is False:
+            return None
+        _write_record(path, data)
+        return data
+
+
+def save_run_record(path: Path, data: dict) -> None:
+    """For the worker adapters (zcrew cx / ag), which keep a record in memory while a worker
+    runs: write it, but leave what the gate owns (verdicts, lastGate) as it is on disk."""
+    with record_lock(path):
+        disk = _retry_busy(lambda: json.loads(path.read_text(encoding="utf-8-sig"))) if path.exists() else {}
+        for key in ("verdicts", "lastGate"):
+            if key in disk:
+                data[key] = disk[key]
+        _write_record(path, data)
+
+
+def current_verdict(data: Mapping[str, Any]) -> str | None:
+    """The verdict of the record's last round, or None while that round waits for one.
+
+    Every round of a thread shares one record: the ``reject`` that led to a correction
+    says nothing about the correction. An entry without a ``round`` counts as current.
+    """
+    last_round = max(0, int(data.get("rounds") or 1) - 1)
+    for entry in reversed(data.get("verdicts") or []):
+        if isinstance(entry, dict) and entry.get("verdict") and entry.get("round", last_round) == last_round:
+            return str(entry["verdict"])
+    return None
+
+
+def record_closed(path: Path, rounds: Any) -> bool:
+    """agent-close on a round nobody decided: it was dropped, not accepted. ``rounds`` is the
+    record's round count from before the close; a round started since is left alone."""
+    def change(data: dict) -> bool | None:
+        if data.get("rounds") != rounds or current_verdict(data) is not None:
+            return False
+        data.setdefault("verdicts", []).append({
+            "at": int(time.time() * 1000), "round": max(0, int(rounds or 1) - 1),
+            "verdict": "closed", "mechanical": None, "note": "closed without a verdict",
+        })
+        return None
+
+    return update_record(path, change) is not None
 
 
 def note_snapshot(result: Any, env: Mapping[str, str]) -> None:
@@ -1179,9 +1288,7 @@ def note_snapshot(result: Any, env: Mapping[str, str]) -> None:
         return
     found = find_record(env, run_id=result["runId"])
     if found and found[1].get("threadId") != result["threadId"]:
-        path, data = found
-        data["threadId"] = result["threadId"]
-        save_record(path, data)
+        update_record(found[0], lambda data: data.update(threadId=result["threadId"]))
 
 
 def record_start(args: Mapping[str, Any], result: Any, env: Mapping[str, str], warnings: list[str],
@@ -1196,14 +1303,16 @@ def record_start(args: Mapping[str, Any], result: Any, env: Mapping[str, str], w
     if thread_id:  # a correction: same record, next round; unknown threads predate gate records
         existing = find_record(env, thread_id=thread_id)
         if existing:
-            path, data = existing
-            data["rounds"] = int(data.get("rounds", 1)) + 1
-            data.setdefault("runIds", []).append(run_id)
-            data["roundStartedAt"] = int(time.time() * 1000)
-            data.setdefault("prompts", []).append(prompt_entry(data["rounds"], run_id, text, data["roundStartedAt"]))
-            if timebox:
-                data["timebox"] = {"seconds": timebox.seconds, "source": timebox.source}
-            save_record(path, data)
+            def next_round(data: dict) -> None:
+                data["rounds"] = int(data.get("rounds", 1)) + 1
+                data.setdefault("runIds", []).append(run_id)
+                data["roundStartedAt"] = int(time.time() * 1000)
+                data.setdefault("prompts", []).append(
+                    prompt_entry(data["rounds"], run_id, text, data["roundStartedAt"]))
+                if timebox:
+                    data["timebox"] = {"seconds": timebox.seconds, "source": timebox.source}
+
+            update_record(existing[0], next_round)
         return
     cwd = args.get("cwd")
     contract = parse_contract(str(args.get("prompt") or ""))
@@ -1400,6 +1509,12 @@ def patch_run_hooks(cls: Any, env: Mapping[str, str]) -> None:
                 hint: dict[str, Any] = {}
                 if mode != "off":
                     hint["verify"] = "before accepting, run: zcrew gate %s" % result["runId"]
+                    try:  # the thread's record is named after its first run: the mod reads verdicts there
+                        found = find_record(env, run_id=result["runId"])
+                        if found:
+                            hint["record"] = found[0].stem
+                    except Exception:  # noqa: BLE001
+                        pass
                 warnings += timebox.warnings if timebox else []
                 if warnings:
                     hint["warnings"] = warnings
@@ -1409,14 +1524,18 @@ def patch_run_hooks(cls: Any, env: Mapping[str, str]) -> None:
         return result
 
     def close_run(self: Any, run_id: Any = None, *, thread_id: Any = None) -> Any:
+        found = None
+        with contextlib.suppress(Exception):  # read before closing: a round started meanwhile is not the closed one
+            found = find_record(env, thread_id=None if run_id else thread_id, run_id=run_id)
         result = original_close(self, run_id, thread_id=thread_id)
         try:
-            found = find_record(env, thread_id=thread_id, run_id=run_id)
-            if found and effective_setting(found[1].get("cwd"), "gateMode", env) != "off" \
-                    and not found[1].get("verdicts") and isinstance(result, dict):
+            # closing an earlier round's run says nothing about the correction that followed it
+            is_last = bool(found) and (not run_id or (found[1].get("runIds") or [None])[-1] == run_id)
+            if found and is_last and effective_setting(found[1].get("cwd"), "gateMode", env) != "off" \
+                    and isinstance(result, dict) and record_closed(found[0], found[1].get("rounds")):
                 result = {**result, "gate": {"warnings": [
-                    "no gate verdict recorded for this run; run: zcrew gate %s, then --accept or --reject"
-                    % (run_id or thread_id)]}}
+                    "no gate verdict recorded for this run, so it is recorded as closed, not accepted; if you "
+                    "accepted it, run: zcrew gate %s --accept \"...\"" % (run_id or thread_id)]}}
         except Exception:  # noqa: BLE001
             pass
         return result

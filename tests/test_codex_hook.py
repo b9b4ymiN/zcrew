@@ -224,6 +224,23 @@ class StopTests(unittest.TestCase):
         runs = hook.current_runs(str(self.project), env, NOW, {})
         self.assertEqual([(r.run_id, r.session_id, r.state) for r in runs], [("run_1", "sess_live", "ended")])
 
+    def test_current_runs_follows_the_correction_of_a_rejected_run(self) -> None:
+        fx = Fixture(Path(self._tmp.name))
+        fx.session("sess_live", str(self.project), "Build it", NOW - 9 * MIN, NOW - 5 * MIN)
+        fx.turn("sess_live", "t1", "completed", NOW - 5 * MIN, NOW - 4 * MIN)
+        gate_dir = Path(self.env["ZCODE_COMMANDER_STATE"]) / "gate"
+        gate_dir.mkdir(parents=True)
+        fixed = {**record("run_1", str(self.project), NOW - 9 * MIN, thread="sess_live", rounds=2,
+                          round_started=NOW - 5 * MIN - 1000),
+                 "runIds": ["run_1", "run_2"], "verdicts": [{"round": 0, "verdict": "reject"}]}
+        path = gate_dir / "run_1.json"
+        env = {**self.env, "ZCREW_ZCODE_DB": str(fx.path)}
+        path.write_text(json.dumps(fixed), encoding="utf-8")
+        self.assertEqual([r.session_id for r in hook.current_runs(str(self.project), env, NOW, {})], ["sess_live"])
+        fixed["verdicts"].append({"round": 1, "verdict": "accept"})
+        path.write_text(json.dumps(fixed), encoding="utf-8")
+        self.assertEqual(hook.current_runs(str(self.project), env, NOW, {}), [])
+
     def test_current_runs_ignores_codex_worker_records(self) -> None:
         fx = Fixture(Path(self._tmp.name))
         fx.session("sess_live", str(self.project), "Build it", NOW - 5 * MIN, NOW - 5 * MIN)

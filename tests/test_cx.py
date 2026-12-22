@@ -771,6 +771,17 @@ class StatusTests(CxFixture):
         self.assertEqual({r["runId"] for r in runs_all},
                          {active["runIds"][0], "codex_old", "codex_verdicted"})
 
+    def test_status_active_shows_the_correction_of_a_rejected_run(self) -> None:
+        self.invoke(["run", str(self.prompt)])
+        [(path, record)] = self.records()
+        record["verdicts"] = [{"at": 1, "round": 0, "verdict": "reject", "mechanical": "FAIL", "note": ""}]
+        path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertEqual(self.status_json("--active")[0], [])
+        record.update(rounds=2, runIds=[*record["runIds"], record["runIds"][0] + ".r2"])
+        path.write_text(json.dumps(record), encoding="utf-8")
+        [run] = self.status_json("--active")[0]
+        self.assertEqual((run["runId"], run["round"], run["verdict"]), (record["runIds"][-1], 2, None))
+
     def test_status_lists_legacy_codex_record_without_worker(self) -> None:
         self.invoke(["run", str(self.prompt)])
         [(path, record)] = self.records()

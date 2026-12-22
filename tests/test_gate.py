@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -708,6 +709,217 @@ class RunCommandTests(RepoFixture):
         self.record([])
         code, _ = self.call(ident="run_zzz")
         self.assertEqual(code, 2)
+
+
+class ReuseGateResultTests(RepoFixture):
+    """`--accept` right after a gate must not run the same VERIFY on the same code again."""
+
+    args, call, saved = RunCommandTests.args, RunCommandTests.call, RunCommandTests.saved
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.count = self.root / "count.txt"  # outside the repo: counting must not change the code
+        self.fail = self.root / "fail.txt"
+        script = self.root / "verify.py"
+        script.write_text(
+            "import pathlib, sys\n"
+            f"p = pathlib.Path({str(self.count)!r})\n"
+            "p.write_text((p.read_text() if p.exists() else '') + 'x')\n"
+            f"sys.exit(1 if pathlib.Path({str(self.fail)!r}).exists() else 0)\n", encoding="utf-8")
+        self.command = f"{PY} {script.as_posix()}"
+        self.write("src/hero/Hero.ts", "export const hero = 2\n")
+        self.record([self.command])
+
+    def runs(self) -> int:
+        return len(self.count.read_text()) if self.count.exists() else 0
+
+    def test_accept_uses_the_result_of_the_same_code(self) -> None:
+        self.assertEqual(self.call(no_verify=False)[0], 0)
+        code, text = self.call(no_verify=False, accept="read the diff")
+        self.assertEqual((code, self.runs()), (0, 1))
+        self.assertIn("not run again", text)
+        self.assertIn("[PASS] verify", text)
+        self.assertEqual(self.saved()["verdicts"][0]["mechanical"], "PASS")
+
+    def test_changed_code_is_checked_again(self) -> None:
+        self.call(no_verify=False)
+        for n, change in enumerate((
+            lambda: self.write("src/hero/Hero.ts", "export const hero = 3\n"),  # tracked, uncommitted
+            lambda: self.write("src/hero/New.ts", "a\n"),  # a new file
+            lambda: self.write("src/hero/New.ts", "b\n"),  # same name, other content
+            lambda: (self.git("add", "-A"), self.git("commit", "-q", "-m", "x")),  # another HEAD
+        ), start=2):
+            change()
+            self.call(no_verify=False, accept="ok")
+            self.assertEqual(self.runs(), n)
+
+    def test_plain_gate_always_runs_verify(self) -> None:
+        self.call(no_verify=False)
+        self.call(no_verify=False)
+        self.assertEqual(self.runs(), 2)
+
+    def test_another_round_is_checked_again(self) -> None:
+        self.call(no_verify=False)
+        data = self.saved()
+        data["rounds"] = 2
+        data["runIds"].append("run_2")
+        compat.save_record(compat.state_dir(self.env) / "run_1.json", data)
+        self.call(ident="run_2", no_verify=False, accept="ok")
+        self.assertEqual(self.runs(), 2)
+
+    def test_a_failed_result_is_retried_unless_overridden(self) -> None:
+        self.fail.write_text("x")
+        self.call(no_verify=False)
+        self.fail.unlink()  # the machine was the problem, not the code
+        self.assertEqual(self.call(no_verify=False, accept="ok")[0], 0)
+        self.assertEqual(self.runs(), 2)
+
+    def test_an_override_uses_the_failed_result(self) -> None:
+        self.fail.write_text("x")
+        self.call(no_verify=False)
+        code, _ = self.call(no_verify=False, accept="ok", override="flaky machine")
+        self.assertEqual((code, self.runs()), (1, 1))
+        self.assertEqual(self.saved()["verdicts"][0]["mechanical"], "FAIL")
+
+    def test_no_verify_accept_keeps_the_proven_result(self) -> None:
+        proof = {"n": 1, "text": "works", "proof": f"`{self.command}`", "kind": "command",
+                 "commands": [self.command], "tests": [], "gate": []}
+        data = self.saved()
+        data["contract"].update(acceptance=[proof], version=2)
+        compat.save_record(compat.state_dir(self.env) / "run_1.json", data)
+        self.call(no_verify=False)
+        self.assertEqual(self.saved()["lastGate"]["dod"]["passed"], 1)
+        self.call(no_verify=True)  # a quick look must not turn a proven criterion into INCONCLUSIVE
+        self.assertEqual(self.saved()["lastGate"]["dod"]["passed"], 1)
+        code, _ = self.call(no_verify=True, accept="ok")
+        self.assertEqual((code, self.runs()), (0, 1))
+        self.assertEqual(self.saved()["verdicts"][0]["verdict"], "accept")
+
+    def test_code_changed_while_verify_ran_is_not_reused(self) -> None:
+        target = (self.repo / "src/hero/Hero.ts").as_posix()
+        (self.root / "verify.py").write_text(
+            f"import pathlib\np = pathlib.Path({str(self.count)!r})\n"
+            "p.write_text((p.read_text() if p.exists() else '') + 'x')\n"
+            f"pathlib.Path({target!r}).write_text('edit ' + p.read_text())\n", encoding="utf-8")
+        self.call(no_verify=False)
+        self.call(no_verify=False, accept="ok")
+        self.assertEqual(self.runs(), 2)
+
+    def same_code(self, change) -> bool:
+        """Whether a change leaves the fingerprint as it was (None never counts as the same)."""
+        before = gate.code_fingerprint(self.saved(), str(self.repo), None)
+        self.assertIsNotNone(before)
+        change()
+        return gate.code_fingerprint(self.saved(), str(self.repo), None) == before
+
+    def test_changes_the_plain_diff_hides_are_seen(self) -> None:
+        hero = self.repo / "src/hero/Hero.ts"
+        kept = hero.read_bytes()
+
+        def stage_other_content() -> None:
+            stat = hero.stat()
+            hero.write_bytes(b"staged only\n")
+            self.git("add", "src/hero/Hero.ts")
+            hero.write_bytes(kept)
+            os.utime(hero, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        self.assertFalse(self.same_code(stage_other_content))
+        self.git("update-index", "--assume-unchanged", "package.json")
+        self.assertFalse(self.same_code(lambda: self.write("package.json", '{"hidden": true}\n')))
+        self.git("config", "core.autocrlf", "true")
+        test_file = self.repo / "src/hero/Hero.test.ts"
+        text = test_file.read_bytes().replace(b"\r\n", b"\n")
+        self.assertFalse(self.same_code(lambda: test_file.write_bytes(text if b"\r\n" in test_file.read_bytes() else text.replace(b"\n", b"\r\n"))))
+
+    def test_a_link_pointing_elsewhere_is_seen(self) -> None:
+        for name in ("a", "b"):
+            self.write(f"{name}/run.txt", "same\n")
+        link = self.repo / "entry"
+        try:
+            link.symlink_to(Path("a") / "run.txt")
+        except OSError:
+            self.skipTest("symlinks need a privilege on this machine")
+
+        def retarget() -> None:
+            link.unlink()
+            link.symlink_to(Path("b") / "run.txt")
+
+        self.assertFalse(self.same_code(retarget))
+
+    def test_code_changed_during_verify_is_said(self) -> None:
+        real = gate.build_report
+
+        def edit_meanwhile(*args: object, **kw: object) -> dict:
+            report = real(*args, **kw)
+            self.write("src/hero/Hero.ts", "export const hero = 9\n")
+            return report
+
+        gate.build_report = edit_meanwhile
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.call(no_verify=False)
+        finally:
+            gate.build_report = real
+        self.assertIn("changed while VERIFY ran", err.getvalue())
+        self.assertNotIn("code", self.saved()["lastGate"])
+
+    def test_what_cannot_be_read_whole_is_never_reused(self) -> None:
+        nested = self.repo / "vendor"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        subprocess.run(["git", "-C", str(nested), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        self.assertIsNone(gate.code_fingerprint(self.saved(), str(self.repo), None))  # untracked checkout
+        self.git("add", "vendor")
+        self.assertIsNone(gate.code_fingerprint(self.saved(), str(self.repo), None))  # tracked as a submodule
+
+    def test_code_changed_while_deciding_records_nothing(self) -> None:
+        self.call(no_verify=False)
+        real = gate.build_report
+
+        def edit_meanwhile(*args: object, **kw: object) -> dict:
+            report = real(*args, **kw)
+            self.write("src/hero/Hero.ts", "export const hero = 9\n")
+            return report
+
+        gate.build_report = edit_meanwhile
+        try:
+            code, _ = self.call(no_verify=False, accept="ok")
+        finally:
+            gate.build_report = real
+        self.assertEqual((code, self.saved()["verdicts"]), (2, []))
+
+    def test_an_earlier_run_id_does_not_settle_the_correction(self) -> None:
+        compat.update_record(compat.state_dir(self.env) / "run_1.json",
+                             lambda d: d.update(rounds=2, runIds=["run_1", "run_9"]))
+        compat.update_record(compat.state_dir(self.env) / "run_1.json",
+                             lambda d: d.update(runIds=["run_1", "run_9"]))
+        self.assertEqual(self.call(accept="ok")[0], 2)
+        compat.update_record(compat.state_dir(self.env) / "run_1.json",
+                             lambda d: d.update(runIds=["run_1abc", "run_9"]))
+        self.assertEqual(self.call(ident="run_1a", accept="ok")[0], 2)  # a short id of the earlier run
+        self.assertEqual(self.saved()["verdicts"], [])
+        self.assertEqual(self.call(ident="run_9", accept="ok")[0], 0)
+        self.assertEqual(self.saved()["verdicts"][0]["round"], 1)
+
+    def test_self_check_never_records_a_verdict(self) -> None:
+        self.assertEqual(self.call(self_check=True, accept="ok")[0], 2)
+        self.assertEqual(self.saved()["verdicts"], [])
+
+    def test_a_verdict_recorded_while_a_gate_runs_survives(self) -> None:
+        path = compat.state_dir(self.env) / "run_1.json"
+        real = gate.build_report
+
+        def slow_gate(*args: object, **kw: object) -> dict:
+            gate.build_report = real
+            self.call(no_verify=True, reject="wrong")  # decided while the first gate still works
+            return real(*args, **kw)
+
+        gate.build_report = slow_gate
+        self.call(no_verify=False)
+        self.assertEqual([v["verdict"] for v in self.saved()["verdicts"]], ["reject"])
+        gate.store_last_gate(path, {"round": 0, "run": "run_1", "mechanical": "PASS"})
+        self.assertEqual([v["verdict"] for v in self.saved()["verdicts"]], ["reject"])
+        self.assertEqual(self.saved()["lastGate"]["mechanical"], "PASS")
 
 
 class WiringTests(unittest.TestCase):

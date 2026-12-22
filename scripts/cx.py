@@ -252,11 +252,11 @@ def enqueue_round(cmd: list[str], record: dict, record_path: Path, *, run_id: st
         if baseline:
             meta["lastExit"] = code or 1
             meta["endedAt"] = int(time.time() * 1000)
-            compat.save_record(record_path, record)
+            compat.save_run_record(record_path, record)
         print(f"cx: background dispatch failed (exit {code or 1}); see {report}", file=sys.stderr)
         return code or 2
     meta["jobId"] = job_id
-    compat.save_record(record_path, record)
+    compat.save_run_record(record_path, record)
     print(f"run id: {run_id}\njob id: {job_id}\nreport: {report}")
     print("next: zcrew cx status")
     return 0
@@ -306,11 +306,22 @@ def reconcile(record: dict, path: Path, *, compat: ModuleType, runner: Runner,
         reports = meta.get("reportPaths") or []
         if reports:
             Path(reports[-1]).write_text(final, encoding="utf-8")
-        meta["endedAt"] = int(time.time() * 1000)
-        meta["lastExit"] = 0 if status == "completed" else 1
-        meta["jobStatus"] = status
-        adopt_thread(record, meta, job.get("threadId"))
-        compat.save_record(path, record)
+
+        def settle(data: dict) -> bool | None:
+            latest = data.get("codex") or {}
+            if latest.get("jobId") != job_id:
+                return False  # a correction was dispatched while the companion answered
+            latest["endedAt"] = int(time.time() * 1000)
+            latest["lastExit"] = 0 if status == "completed" else 1
+            latest["jobStatus"] = status
+            adopt_thread(data, latest, job.get("threadId"))
+            return None
+
+        settled = compat.update_record(path, settle)
+        if settled is None:
+            return "unknown"
+        record.clear()
+        record.update(settled)
         return status
     except (CxError, OSError, UnicodeError):
         return "unknown"
@@ -345,9 +356,6 @@ def contract_title(text: Any) -> str:
 def status_entry(record: Mapping[str, Any], status: str) -> dict[str, Any]:
     meta = record.get("codex") or {}
     reports = meta.get("reportPaths") or []
-    verdicts = record.get("verdicts") or []
-    last = verdicts[-1] if verdicts else None
-    verdict = last.get("verdict") if isinstance(last, dict) else last
     return {
         "runId": (record.get("runIds") or [None])[-1],
         "worker": "codex",
@@ -361,15 +369,15 @@ def status_entry(record: Mapping[str, Any], status: str) -> dict[str, Any]:
         "endedAt": meta.get("endedAt"),
         "round": record.get("rounds"),
         "report": reports[-1] if reports else None,
-        "verdict": verdict if isinstance(verdict, str) and verdict else None,
+        "verdict": load_sibling("bridge_compat").current_verdict(record),
         "warning": meta.get("warning"),
     }
 
 
 def is_active(record: Mapping[str, Any], now: int) -> bool:
-    """--active keeps unverdicted runs from the last day, ended ones included:
+    """--active keeps runs whose last round has no verdict from the last day, ended ones included:
     the mod needs to see a run's end exactly once."""
-    if record.get("verdicts"):
+    if load_sibling("bridge_compat").current_verdict(record):
         return False
     started = record.get("startedAt")
     return (isinstance(started, int) and not isinstance(started, bool)
@@ -481,7 +489,7 @@ def dispatch(args: argparse.Namespace, *, runner: Runner, which: Callable[..., s
                            background=bool(args.background))
         fallback = False
         # Persist the run baseline first; a correction round is only committed after success.
-        compat.save_record(record_path, record)
+        compat.save_run_record(record_path, record)
         if args.background:
             return enqueue_round(cmd, record, record_path, run_id=run_id, report=report,
                                  compat=compat, runner=runner, env=env, repo=repo, baseline=True)
@@ -560,7 +568,7 @@ def dispatch(args: argparse.Namespace, *, runner: Runner, which: Callable[..., s
         raise CxError(f"no Thread ready session id in {report}; fresh correction not recorded")
     record["codex"]["lastExit"] = result.returncode
     record["codex"]["endedAt"] = int(time.time() * 1000)
-    compat.save_record(record_path, record)
+    compat.save_run_record(record_path, record)
     if result.returncode:
         print(f"cx: worker failed (exit {result.returncode}); see {report}", file=sys.stderr)
         return result.returncode

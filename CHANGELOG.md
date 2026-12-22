@@ -2,6 +2,24 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
+## Unreleased
+
+### Changed
+
+- **`zcrew gate RUN --accept` no longer runs the same VERIFY twice.** When the code, the contract and the round are the same as in the last gate (at most 24 hours ago), the decision takes its results over and says so. Changed code is checked again; a failed result is tried again unless you override or reject; a plain `zcrew gate RUN` always runs everything. Files git ignores do not count as a change; with submodules or nested checkouts nothing is reused. When files change while VERIFY runs, the gate says so and keeps nothing for reuse. It cannot tell in a repository with submodules or nested checkouts, and gives no warning there.
+- **`agent-close` on a run nobody decided is recorded as `closed`** in the gate record: closed, not accepted. A later `--accept` still counts.
+
+### Fixed
+
+- **Cards hung at "รอ Claude ตัดสิน" after the verdict was recorded** (mod 0.9.1). Every round of a ZCode thread shares the record named after its first run, but the mod looked for a file named after the correction. A card now reads the thread's record and only its own round's verdict. A run that was only closed shows "ปิดแล้ว" and no longer counts as accepted.
+- **VERIFY commands starting with `sh` or `bash` failed on Windows** ("'sh' is not recognized"): the gate runs them through Git Bash.
+- **Four mod tests had gone stale** in 0.18.0, which CI cannot see because it runs only the model tests: `claude plugin test mod/zcrew` passes again.
+- **`--no-verify` made proven criteria INCONCLUSIVE** and so blocked the accept after a full gate. It keeps the proven result now.
+- **A verdict could be lost** when another process wrote the same gate record at that moment (a slow gate, `zcrew cx`/`ag`, the bridge). Every writer now changes the record as it is on disk, under a lock.
+- **`zcrew gate OLD_RUN --accept` settled the correction** that followed it, because the rounds share one record. It is refused and names the latest run. `--self` with `--accept`/`--reject` is refused too: it records nothing.
+- **A failed `agent-close`** no longer marks the card closed, and a Codex run decided between two polls no longer stays "running".
+- **A Codex correction after a reject disappeared** from the mod's feed and from the Codex Stop hook, because the reject of the earlier round counted for it.
+
 ## 0.18.0 — 2026-12-22
 
 The zcrew mod (0.9.0) no longer leaves finished runs hanging at "รอ Claude ตัดสิน", shows useful numbers while idle, and draws symbols Windows terminals can show. The repo gets CI on Windows and Ubuntu, and Python 3.11 is now required.

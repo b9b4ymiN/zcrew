@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -959,10 +960,12 @@ class _HookManager:
         self.states: list[str] = ["running"]
         self.controls: list[tuple] = []
         self.thread = None
+        self.start_id = "run_1"
+        self.on_close = lambda: None
 
     def start(self, args):
         self.started.append(dict(args))
-        return {"runId": "run_1", "status": "queued", "revision": 1, "threadId": self.thread}
+        return {"runId": self.start_id, "status": "queued", "revision": 1, "threadId": self.thread}
 
     def wait(self, run_id, **kwargs):
         status = self.states.pop(0) if len(self.states) > 1 else self.states[0]
@@ -973,6 +976,7 @@ class _HookManager:
         return {"runId": run_id, "status": "stopping", "revision": 3}
 
     def close_run(self, run_id=None, *, thread_id=None):
+        self.on_close()
         return {"runId": run_id or "run_1", "status": "closed", "revision": 4}
 
 
@@ -1121,6 +1125,8 @@ class PosixShellTests(unittest.TestCase):
             "export PATH=$PWD/bin:$PATH",
             "echo built at $(date)",
             "touch marker && cp a b || mv a c",
+            "sh mod/zcrew/tests/zcrew-model-test.sh",  # cmd.exe has no sh; its bash is WSL
+            "bash rules/ci-results.sh && cargo xtask parity",
         ):
             self.assertTrue(compat.needs_posix_shell(command), command)
 
@@ -1278,6 +1284,92 @@ class ResolveTimeboxTests(RunHookFixture):
         self.assertIn("Run the VERIFY commands before then", notice)
 
 
+class CurrentVerdictTests(unittest.TestCase):
+    def test_only_the_last_round_counts(self) -> None:
+        rejected = {"rounds": 1, "verdicts": [{"round": 0, "verdict": "reject"}]}
+        self.assertEqual(compat.current_verdict(rejected), "reject")
+        self.assertIsNone(compat.current_verdict({**rejected, "rounds": 2}))  # a correction was sent since
+        self.assertIsNone(compat.current_verdict({"rounds": 1, "verdicts": []}))
+        self.assertIsNone(compat.current_verdict({}))
+
+    def test_a_later_verdict_of_the_round_wins(self) -> None:
+        data = {"rounds": 2, "verdicts": [{"round": 0, "verdict": "reject"}, {"round": 1, "verdict": "closed"},
+                                          {"round": 1, "verdict": "accept"}]}
+        self.assertEqual(compat.current_verdict(data), "accept")
+
+    def test_an_entry_without_a_round_counts(self) -> None:
+        self.assertEqual(compat.current_verdict({"rounds": 3, "verdicts": [{"verdict": "accept"}]}), "accept")
+
+
+class RecordWriteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self._tmp.name) / "run_1.json"
+        compat.save_record(self.path, {"runIds": ["run_1"], "verdicts": []})
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def read(self) -> dict:
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_writers_at_the_same_time_lose_nothing(self) -> None:
+        errors: list[BaseException] = []
+
+        def write(n: int) -> None:
+            try:
+                for i in range(15):
+                    compat.update_record(self.path, lambda d: d["verdicts"].append(n * 100 + i))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=write, args=(n,)) for n in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(self.read()["verdicts"])), 90)
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
+
+    def test_a_worker_adapter_never_undoes_a_verdict(self) -> None:
+        old = self.read()  # what zcrew cx / ag loaded before the verdict came
+        compat.update_record(self.path, lambda d: d.update(verdicts=[{"round": 0, "verdict": "accept"}],
+                                                           lastGate={"mechanical": "PASS"}))
+        compat.save_run_record(self.path, {**old, "codex": {"endedAt": 5}})
+        saved = self.read()
+        self.assertEqual((saved["verdicts"][0]["verdict"], saved["lastGate"]["mechanical"], saved["codex"]["endedAt"]),
+                         ("accept", "PASS", 5))
+
+    def test_a_change_can_be_called_off(self) -> None:
+        self.assertIsNone(compat.update_record(self.path, lambda d: d.update(x=1) or False))
+        self.assertNotIn("x", self.read())
+
+    def test_a_killed_writer_leaves_no_lock_behind(self) -> None:
+        code = ("import importlib.util, os, sys\nfrom pathlib import Path\n"
+                "s = importlib.util.spec_from_file_location('c', sys.argv[1]); c = importlib.util.module_from_spec(s)\n"
+                "sys.modules['c'] = c; s.loader.exec_module(c)\n"
+                "with c.record_lock(Path(sys.argv[2])):\n    os._exit(7)\n")
+        done = subprocess.run([sys.executable, "-c", code, str(SCRIPTS / "bridge_compat.py"), str(self.path)], timeout=30)
+        self.assertEqual(done.returncode, 7)
+        start = time.monotonic()
+        compat.update_record(self.path, lambda d: d.update(x=1))
+        self.assertEqual(self.read()["x"], 1)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_a_held_lock_is_never_taken_however_old(self) -> None:
+        wait, compat.RECORD_LOCK_WAIT_SECONDS = compat.RECORD_LOCK_WAIT_SECONDS, 0.1
+        try:
+            with compat.record_lock(self.path):
+                for lock in self.path.parent.glob("*.lock"):
+                    os.utime(lock, (1, 1))
+                with self.assertRaises(OSError):
+                    compat.update_record(self.path, lambda d: d.update(x=1))
+        finally:
+            compat.RECORD_LOCK_WAIT_SECONDS = wait
+        self.assertNotIn("x", self.read())
+
+
 class PatchRunHooksTests(RunHookFixture):
     # These pin the v1 behaviour of the hooks; the contract v2 lint has its own tests
     # (ContractLintHookTests), so it is off here, in the user config.
@@ -1321,6 +1413,53 @@ class PatchRunHooksTests(RunHookFixture):
         self.assertEqual(record["contract"]["verify"], ["npm test -- Hero"])
         self.assertEqual(record["rounds"], 1)
         self.assertEqual(record["verdicts"], [])
+
+    def gate_record(self) -> dict:
+        return json.loads((self.root / "state" / "gate" / "run_1.json").read_text(encoding="utf-8"))
+
+    def test_start_names_the_record_of_the_thread(self) -> None:
+        manager = self.patched()
+        manager.thread = "sess_1"
+        self.assertEqual(self.run_start(manager, self.start_args())["gate"]["record"], "run_1")
+        manager.start_id = "run_2"
+        fix = self.run_start(manager, self.start_args(prompt="REVIEW RESULT: FAIL", threadId="sess_1"))
+        self.assertEqual((fix["runId"], fix["gate"]["record"]), ("run_2", "run_1"))
+
+    def test_close_without_a_verdict_is_recorded_as_closed(self) -> None:
+        manager = self.patched()
+        self.run_start(manager, self.start_args())
+        result = manager.close_run("run_1")
+        self.assertIn("no gate verdict", result["gate"]["warnings"][0])
+        [entry] = self.gate_record()["verdicts"]
+        self.assertEqual((entry["verdict"], entry["round"]), ("closed", 0))
+        manager.close_run("run_1")
+        self.assertEqual(len(self.gate_record()["verdicts"]), 1)  # once is enough
+
+    def test_close_keeps_an_accept(self) -> None:
+        manager = self.patched()
+        self.run_start(manager, self.start_args())
+        path = self.root / "state" / "gate" / "run_1.json"
+        compat.save_record(path, {**self.gate_record(), "verdicts": [{"round": 0, "verdict": "accept"}]})
+        self.assertNotIn("gate", manager.close_run("run_1"))
+        self.assertEqual(compat.current_verdict(self.gate_record()), "accept")
+
+    def test_a_round_started_while_closing_the_thread_stays_open(self) -> None:
+        manager = self.patched()
+        manager.thread = "sess_1"
+        self.run_start(manager, self.start_args())
+        path = self.root / "state" / "gate" / "run_1.json"
+        manager.on_close = lambda: compat.update_record(path, lambda d: d.update(rounds=2, runIds=["run_1", "run_2"]))
+        manager.close_run(thread_id="sess_1")
+        self.assertEqual(self.gate_record()["verdicts"], [])
+
+    def test_closing_an_earlier_round_leaves_the_correction_open(self) -> None:
+        manager = self.patched()
+        manager.thread = "sess_1"
+        self.run_start(manager, self.start_args())
+        manager.start_id = "run_2"
+        self.run_start(manager, self.start_args(prompt="REVIEW RESULT: FAIL", threadId="sess_1"))
+        manager.close_run("run_1")
+        self.assertEqual(self.gate_record()["verdicts"], [])
 
     def test_verify_file_names_warn_at_start(self) -> None:
         manager = self.patched()
