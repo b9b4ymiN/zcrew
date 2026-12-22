@@ -439,13 +439,13 @@ test('a codex run appears from the feed unobserved, and its end gates and wakes 
   expect(prompts.length).toBe(1)
   expect(prompts[0]).toContain(`${CX_ID} "Fix the gate" [Codex]: completed after 1 min; gate MECHANICAL PASS.`)
   expect(prompts[0]).toContain(`Its worker report (read it instead of agent-wait): /work/.cx/${CX_ID}.report.md`)
-  expect(gateCalls.length).toBe(1) // `zcrew gate <runId> --json` ran for the Codex run
+  expect(gateCalls.filter(c => / gate /.test(c)).length).toBe(1) // `zcrew gate <runId> --json` ran once for the Codex run (the idle pane also calls stats)
   expect(gateCalls[0]).toContain(`gate ${CX_ID} --json`)
   await clock.advance(60_000)
   expect(prompts.length).toBe(1) // woken once
 })
 
-test('a codex correction replaces its base card', { timeoutMs: 20000 }, async ($, on) => {
+test('a codex correction replaces its base card', { options: { glyphs: 'full' }, timeoutMs: 20000 }, async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.env(on, { HOME: '/home/u' })
   on('process.run', ($, e) => {
@@ -460,7 +460,7 @@ test('a codex correction replaces its base card', { timeoutMs: 20000 }, async ($
   await $.session.start({ cwd: '/work' } as never)
   await clock.advance(15_000)
   const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
-  expect(await pane.find({ type: 'Text', text: /Codex · Fix the gate · แก้รอบ 1/ } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /Codex · Fix the gate · R2/ } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /1 งาน · ช่าง/ } as never)).toBeDefined() // the base card is gone, not stacked
   await pane.unmount()
 })
@@ -496,6 +496,108 @@ test('a codex correction learns its verdict from the base record file', { option
   expect(await pane.find({ type: 'Text', text: /✓ Codex · Fix the gate/ } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: 'accepted' } as never)).toBeDefined() // the verdict draws, not "waiting for Claude"
   await pane.unmount()
+})
+
+test('a zcode correction learns its verdict from the first round\'s record', { options: { language: 'en' }, timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  const reads: string[] = []
+  const status: Record<string, string> = { run_1: 'running', run_2: 'running' }
+  // every round of the thread is written into the file named after its first run: run_1.json
+  let record = { runIds: ['run_1'], rounds: 1, verdicts: [{ round: 0, verdict: 'reject' }] }
+  let starts = 0
+  on('tool.call', { tool: START }, () => {
+    starts += 1
+    const runId = starts === 1 ? 'run_1' : 'run_2'
+    return { result: {}, text: JSON.stringify({ runId, threadId: 'th_7', status: 'running', revision: 1 }) } // no `gate.record`: an older bridge
+  })
+  on('mcp.call', ($, e) => {
+    const runId = String((e as unknown as { args?: { runId?: string } }).args?.runId ?? '')
+    return { value: { content: [{ type: 'text', text: JSON.stringify({ runId, status: status[runId], revision: 3 }) }], isError: false } } as never
+  })
+  on('process.run', ($, e) => {
+    const argv = (e as unknown as { argv: readonly string[] }).argv
+    if (argv.includes('cx')) return { value: { exitCode: 0, stdout: '{"runs":[]}', stderr: '' } } as never
+    if (argv.includes('capacity')) return { value: { exitCode: 0, stdout: CAP_JSON(false), stderr: '' } } as never
+    return { value: { exitCode: 0, stdout: '{}', stderr: '' } } as never
+  })
+  on('fs.read', ($, e) => {
+    const path = String((e as unknown as { path: string }).path).replace(/\\/g, '/').toLowerCase()
+    reads.push(path)
+    return path.endsWith('/.zcode-commander/gate/run_1.json') ? { value: JSON.stringify(record) } as never : { deny: 'absent' } as never
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  on('prompt.submit', ($, e) => ({ text: e.text }) as never)
+  for (const op of ['ui.status', 'ui.toast', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: '/work' } as never)
+  await $.tool.call({ tool: START, prompt: CONTRACT, cwd: '/work' } as never) // the thread's first round
+  status.run_1 = 'completed'
+  await clock.advance(15_000) // run_1 ends; `zcrew gate run_1 --reject` is already in run_1.json
+  let pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
+  expect(await pane.find({ type: 'Text', text: 'sent back' } as never)).toBeDefined()
+  await pane.unmount()
+  reads.length = 0
+  await $.tool.call({ tool: START, prompt: 'REVIEW RESULT: FAIL\n- AC 1', cwd: '/work', threadId: 'th_7' } as never) // the correction
+  status.run_2 = 'completed'
+  record = { runIds: ['run_1', 'run_2'], rounds: 2, verdicts: [{ round: 0, verdict: 'reject' }] } // the bridge listed run_b when it started
+  await clock.advance(15_000) // run_2 ends: the record still holds round 0's verdict only
+  pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
+  expect(await pane.find({ type: 'Text', text: 'waiting for Claude' } as never)).toBeDefined() // round 0's reject is not its verdict
+  expect(await pane.find({ type: 'Text', text: 'sent back' } as never)).toBeUndefined()
+  await pane.unmount()
+  record = { runIds: ['run_1', 'run_2'], rounds: 2, verdicts: [{ round: 0, verdict: 'reject' }, { round: 1, verdict: 'accept' }] }
+  await clock.advance(15_000) // `zcrew gate run_2 --accept` lands in run_1.json, as round 1
+  pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
+  expect(await pane.find({ type: 'Text', text: 'waiting for Claude' } as never)).toBeUndefined() // the verdict is recorded: the wait is over
+  expect(await pane.find({ type: 'Text', text: 'accepted' } as never)).toBeDefined()
+  await pane.unmount()
+  expect(reads.some(p => p.endsWith('/gate/run_2.json'))).toBe(false) // the correction has no file of its own
+})
+
+test('a run accepted and closed in one go shows the accept, and a late accept beats closed', { options: { language: 'en' }, timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  const verdicts: Record<string, { round: number; verdict: string }[]> = { run_1: [], run_2: [] }
+  let starts = 0
+  on('tool.call', { tool: START }, () => {
+    starts += 1
+    return { result: {}, text: JSON.stringify({ runId: `run_${starts}`, threadId: `th_${starts}`, status: 'running', revision: 1 }) }
+  })
+  on('tool.call', { tool: 'mcp__zcode_executor__agent-close' }, () => ({ result: {}, text: '{}' }))
+  on('mcp.call', ($, e) => {
+    const runId = String((e as unknown as { args?: { runId?: string } }).args?.runId ?? '')
+    return { value: { content: [{ type: 'text', text: JSON.stringify({ runId, status: 'completed', revision: 3 }) }], isError: false } } as never
+  })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '{}', stderr: '' } }) as never)
+  on('fs.read', ($, e) => {
+    const id = /gate\/(run_\d)\.json$/.exec(String((e as unknown as { path: string }).path).replace(/\\/g, '/'))?.[1]
+    return id ? { value: JSON.stringify({ runIds: [id], rounds: 1, verdicts: verdicts[id] }) } as never : { deny: 'absent' } as never
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  on('prompt.submit', ($, e) => ({ text: e.text }) as never)
+  for (const op of ['ui.status', 'ui.toast', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  const shows = async (text: string): Promise<boolean> => {
+    const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
+    const found = await pane.find({ type: 'Text', text } as never)
+    await pane.unmount()
+    return found !== undefined
+  }
+  await $.session.start({ cwd: '/work' } as never)
+  await $.tool.call({ tool: START, prompt: CONTRACT, cwd: '/work' } as never)
+  await clock.advance(15_000)
+  verdicts.run_1 = [{ round: 0, verdict: 'accept' }] // `zcrew gate run_1 --accept`, then agent-close before the next tick
+  await $.tool.call({ tool: 'mcp__zcode_executor__agent-close', runId: 'run_1' } as never)
+  expect(await shows('accepted')).toBe(true)
+  await $.tool.call({ tool: START, prompt: CONTRACT, cwd: '/work2' } as never)
+  await clock.advance(15_000)
+  await $.tool.call({ tool: 'mcp__zcode_executor__agent-close', runId: 'run_2' } as never)
+  expect(await shows('closed')).toBe(true)
+  verdicts.run_1 = [] // only run_2 can bring the next "accepted"
+  verdicts.run_2 = [{ round: 0, verdict: 'closed' }, { round: 0, verdict: 'accept' }]
+  await clock.advance(15_000)
+  expect(await shows('closed')).toBe(false)
 })
 
 test('the codex feed is polled in the session folder', { timeoutMs: 20000 }, async ($, on) => {
@@ -555,7 +657,7 @@ const SHOW_JSON = JSON.stringify({
   last_at_ms: 1_003_000,
 })
 
-test('the pane shows live activity sections, and a finished run takes one line', { timeoutMs: 20000 }, async ($, on) => {
+test('the pane shows live activity sections, and a finished run takes one line', { options: { glyphs: 'full' }, timeoutMs: 20000 }, async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.env(on, { HOME: '/home/u' })
   const showCalls: string[] = []
@@ -602,14 +704,14 @@ test('the pane shows live activity sections, and a finished run takes one line',
   expect(showCalls.length).toBeGreaterThan(0)
   expect(showCalls[0]).toContain('show th_7 --json --last 20')
   const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...PANE } as never)
-  expect(await pane.find({ type: 'Text', text: /━ กำลังทำ/ } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /· กำลังทำ/ } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /✎ แก้/ } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /scripts\/gate\.py/ } as never)).toBeDefined() // the size note is stripped
   expect(await pane.find({ type: 'Text', text: /\$ รัน/ } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /python -m unittest/ } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /◷ ล่าสุด/ } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /แก้ 3 ไฟล์ · รัน 5 ครั้ง/ } as never)).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: /━ เสร็จแล้ว/ } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /· เสร็จแล้ว/ } as never)).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /✓ Second task\./ } as never)).toBeDefined() // one line: title left
   expect(await pane.find({ type: 'Text', text: 'ผ่าน' } as never)).toBeDefined() // its state right, no card rows
   await pane.unmount()
