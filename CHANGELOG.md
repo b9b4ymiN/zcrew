@@ -11,6 +11,9 @@ All notable changes to the Claude Commander × ZCode Executor Kit are recorded h
 
 ### Fixed
 
+- **Cards hung at "รอ Claude ตัดสิน" after the verdict was recorded** (mod 0.9.1). Every round of a ZCode thread shares the record named after its first run, but the mod looked for a file named after the correction. A card now reads the thread's record and only its own round's verdict. A run that was only closed shows "ปิดแล้ว" and no longer counts as accepted.
+- **VERIFY commands starting with `sh` or `bash` failed on Windows** ("'sh' is not recognized"): the gate runs them through Git Bash.
+- **Four mod tests had gone stale** in 0.18.0, which CI cannot see because it runs only the model tests: `claude plugin test mod/zcrew` passes again.
 - **`--no-verify` made proven criteria INCONCLUSIVE** and so blocked the accept after a full gate. It keeps the proven result now.
 - **A verdict could be lost** when it was recorded while another gate of the same run was still working: the slow gate wrote its old copy of the record back.
 - **A Codex correction after a reject disappeared** from the mod's feed and from the Codex Stop hook, because the reject of the earlier round counted for it.

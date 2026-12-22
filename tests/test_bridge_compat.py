@@ -1122,6 +1122,8 @@ class PosixShellTests(unittest.TestCase):
             "export PATH=$PWD/bin:$PATH",
             "echo built at $(date)",
             "touch marker && cp a b || mv a c",
+            "sh mod/zcrew/tests/zcrew-model-test.sh",  # cmd.exe has no sh; its bash is WSL
+            "bash rules/ci-results.sh && cargo xtask parity",
         ):
             self.assertTrue(compat.needs_posix_shell(command), command)
 

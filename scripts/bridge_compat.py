@@ -854,7 +854,7 @@ def parse_timebox(prompt: str) -> int | None:
 EXECUTABLE_SUFFIXES = (".sh", ".cmd", ".bat", ".ps1", ".exe")
 POSIX_ONLY_WORDS = frozenset(
     {"rm", "cp", "mv", "test", "[", "touch", "export", "sed", "head", "tail",
-     "grep", "cat", "ls", "mkdir", "which"}
+     "grep", "cat", "ls", "mkdir", "which", "sh", "bash"}
 )
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
