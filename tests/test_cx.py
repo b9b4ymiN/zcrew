@@ -49,7 +49,8 @@ class CxFixture(unittest.TestCase):
     """A temp repo plus the real bridge_compat/gate siblings and an injected runner."""
 
     def setUp(self) -> None:
-        self.root = Path(tempfile.mkdtemp(prefix="cx-test-"))
+        # resolve(): on Windows runners the temp dir is an 8.3 short path (RUNNER~1); cx reports the long one
+        self.root = Path(tempfile.mkdtemp(prefix="cx-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.home = self.root / "home"
         self.repo = self.root / "repo"
