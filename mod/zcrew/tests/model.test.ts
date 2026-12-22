@@ -4,6 +4,7 @@ import type { RunView } from '../types'
 import type { Seg, UsageSample, UsageView } from '../hooks/model'
 import {
   BURN_WINDOW_MS, addSample, bigNumber, burnRate, clockOf, contractRows, countdown, crewStatusText, dodMarks, dodOf, dodText, hudRows, hudStatusText,
+  REVIEW_NUDGE_MS, REVIEW_NUDGES, REVIEW_STALE_MS, isStaleReview, nudgeDue, nudgeMessage, waitText, waitsForVerdict,
   glyphModeOf, glyphSample, glyphSegs, glyphText, idleRows, parseContractView, pickRound, ring, runwayOf, todayOf, widthOf,
 } from '../hooks/model'
 import {
@@ -884,6 +885,46 @@ describe('glyphs and the idle pane', () => {
     expect(idleRows(undefined, NOW, 'th', 40)[0][0].text).toBe('ยังไม่มีสถิติวันนี้')
     expect(idleRows(todayOf(JSON.stringify({ summary: { finished: 0, unfinished: 0 }, tasks: [] })), NOW, 'en', 40)[0][0].text)
       .toBe('no worker tasks in this folder today')
+  })
+})
+
+describe('runs waiting for the verdict', () => {
+  const done = (over: Partial<RunView>) => run({ status: 'completed', woke: true, endedAt: NOW - 20 * 60_000, gate: { mechanical: 'PASS', summary: '' }, ...over })
+
+  test('a woken, finished run without a verdict waits; a recorded or closed one does not', () => {
+    expect(waitsForVerdict(done({}), NOW, BOX)).toBe(true)
+    expect(waitsForVerdict(done({ gate: { mechanical: 'FAIL', summary: 'scope' } }), NOW, BOX)).toBe(true)
+    expect(waitsForVerdict(done({ verdict: 'accept' }), NOW, BOX)).toBe(false)
+    expect(waitsForVerdict(done({ verdict: 'closed' }), NOW, BOX)).toBe(false)
+    expect(waitsForVerdict(done({ woke: false }), NOW, BOX)).toBe(false) // the first wake is still pending
+    expect(waitsForVerdict(done({ status: 'failed' }), NOW, BOX)).toBe(false) // a failed run is not a review
+    expect(waitsForVerdict(run({}), NOW, BOX)).toBe(false)
+  })
+
+  test('reminders: after REVIEW_NUDGE_MS, then again after another, at most REVIEW_NUDGES', () => {
+    expect(nudgeDue([done({ endedAt: NOW - REVIEW_NUDGE_MS + 1 })], NOW, BOX)).toEqual([])
+    expect(nudgeDue([done({})], NOW, BOX).length).toBe(1)
+    expect(nudgeDue([done({ nudges: 1, nudgedAt: NOW - 60_000 })], NOW, BOX)).toEqual([])
+    expect(nudgeDue([done({ nudges: 1, nudgedAt: NOW - REVIEW_NUDGE_MS })], NOW, BOX).length).toBe(1)
+    expect(nudgeDue([done({ nudges: REVIEW_NUDGES, nudgedAt: 0 })], NOW, BOX)).toEqual([])
+  })
+
+  test('stale after REVIEW_STALE_MS, and the wait shows in the detail', () => {
+    expect(isStaleReview(done({}), NOW, BOX)).toBe(false)
+    const old = done({ endedAt: NOW - REVIEW_STALE_MS - 60_000 })
+    expect(isStaleReview(old, NOW, BOX)).toBe(true)
+    expect(waitText(done({}), NOW, 'th')).toBe(' 20 นาที')
+    expect(waitText(old, NOW, 'en')).toBe(' · stale 2 h')
+    expect(detailOf(done({}), NOW, BOX, 'th')).toBe('ตรวจอัตโนมัติผ่าน · รอ Claude ตัดสิน 20 นาที')
+    expect(detailOf(done({ verdict: 'accept' }), NOW, BOX, 'en')).toBe('accepted')
+  })
+
+  test('the reminder names every waiting run and how to record its verdict', () => {
+    const text = nudgeMessage([done({}), done({ runId: 'run_2', title: 'Other', worker: 'codex' })], NOW)
+    expect(text).toContain('run_1 "Hero section": waiting 20 min')
+    expect(text).toContain('`zcrew gate run_1 --accept "..."`')
+    expect(text).toContain('`zcrew cx gate run_2 --accept "..."`')
+    expect(text).toContain('agent-close')
   })
 })
 

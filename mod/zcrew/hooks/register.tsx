@@ -34,9 +34,9 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { RunView, Viewer } from '../types'
 import {
   DEFAULT_CONTEXT_WINDOW, HANDS_FREE_LIMIT, SERVER, TERMINAL,
-  addSample, agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, clipRow, contextCrossed, contextPercent, contextText, contractRows, crewStatusText, detailOf, dodMarks, dodText, fitPath, fitText, fiveHourOf, gateSummary, glyphModeOf, glyphSegs, glyphText, handsFreeNote, hudRows, hudStatusText, iconOf, idleRows,
+  addSample, agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, clipRow, contextCrossed, contextPercent, contextText, contractRows, crewStatusText, detailOf, dodMarks, dodText, fitPath, fitText, fiveHourOf, gateSummary, glyphModeOf, glyphSegs, glyphText, handsFreeNote, hudRows, hudStatusText, iconOf, idleRows, isStaleReview, nudgeDue, nudgeMessage,
   isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, todayOf, recordIdOf, rule, stageColor, stageOf,
-  titleOf, turnOver, wakeMessage, widthOf, words,
+  titleOf, turnOver, waitsForVerdict, wakeMessage, widthOf, words,
 } from './model'
 import type { CapView, GlyphMode, Lang, PaneGroupKey, Seg, TodayView, UsageSample, UsageView } from './model'
 
@@ -282,6 +282,40 @@ async function scheduleWake($: EngineInterface, run: RunView, gate = true): Prom
   ctx.wakeTimer = $.clock.after(WAKE_DEBOUNCE_MS, () => void wake($))
 }
 
+// Finished runs that still wait for Claude's verdict get a reminder (all of them in one prompt) every
+// REVIEW_NUDGE_MS, at most REVIEW_NUDGES times each; never while a wake is pending. Never throws.
+async function nudge($: EngineInterface, now: number): Promise<void> {
+  if (ctx.wakeTimer) return
+  const list = await allRuns($)
+  const due = nudgeDue(list, now, ctx.boxMs)
+  if (due.length === 0) return
+  const waiting = list.filter(r => waitsForVerdict(r, now, ctx.boxMs))
+  for (const run of due) await patch($, run.runId, { nudges: (run.nudges ?? 0) + 1, nudgedAt: now })
+  if (ctx.handsFree) {
+    try { await $.prompt.submit({ text: nudgeMessage(waiting, now) }) } catch { /* another plugin refused the prompt */ }
+  }
+  const text = ctx.lang === 'th' ? `zcrew: ${waiting.length} งานรอ Claude ตัดสิน` : `zcrew: ${waiting.length} run(s) waiting for Claude's decision`
+  try { await $.ui.notify(gx(text), { title: 'zcrew' }) } catch { /* notifications off */ }
+}
+
+// [ให้ Claude ตรวจ] on a waiting card: the same reminder, for this run, now.
+async function reviewNow($: EngineInterface, run: RunView): Promise<void> {
+  const now = await $.clock.now()
+  await patch($, run.runId, { nudgedAt: now })
+  try { await $.prompt.submit({ text: nudgeMessage([run], now) }) } catch { /* another plugin refused the prompt */ }
+}
+
+// [ปิดการ์ด] on a stale card: off the board only; the gate record and the worker thread stay as they are.
+async function dismiss($: EngineInterface, runId: string): Promise<void> {
+  await update($, runs, current => {
+    if (!current[runId]) return current
+    const rest = { ...current }
+    delete rest[runId]
+    return rest
+  })
+  await refreshChrome($)
+}
+
 // The idle pane's totals: one `zcrew stats --days 1 --json` for the session folder at a time,
 // at most every TODAY_EVERY_MS (sooner once a run ends: todayAt is reset). Never throws.
 async function readToday($: EngineInterface, now: number): Promise<void> {
@@ -430,6 +464,7 @@ async function tick($: EngineInterface): Promise<void> {
       const verdict = await readVerdict($, recordIdOf(run)) // recorded by `zcrew gate --accept/--reject`; all Codex rounds share the base's record
       if (verdict) await patch($, run.runId, { verdict })
     }
+    await nudge($, now)
     if ((await allRuns($)).some(isActive)) await readCap($)
     else await readToday($, now)
     await refreshChrome($)
@@ -657,7 +692,15 @@ export const register: Register = (on, options) => {
                       <Text dimColor wrap="truncate-end">{gx(state)}</Text>
                     </Box>
                     {dodRow(run)}
-                    <Box flexDirection="row">{ordersButton(run)}</Box>
+                    <Box flexDirection="row">
+                      {ordersButton(run)}
+                      {waitsForVerdict(run, now, ctx.boxMs)
+                        ? <Button key={`n${run.runId}`} plain label={` [${w.reviewNow}]`} onPress={() => { void reviewNow($, run) }} />
+                        : null}
+                      {isStaleReview(run, now, ctx.boxMs)
+                        ? <Button key={`x${run.runId}`} plain label={` [${w.dismiss}]`} onPress={() => { void dismiss($, run.runId) }} />
+                        : null}
+                    </Box>
                   </Box>
                 )
               }

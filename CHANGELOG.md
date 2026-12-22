@@ -13,6 +13,7 @@ All notable changes to the Claude Commander × ZCode Executor Kit are recorded h
 
 ### Fixed
 
+- **Runs hung at "รอ Claude ตัดสิน".** The mod woke Claude once per finished run; if Claude was busy, or reviewed without recording a verdict, the card waited for the rest of the session. Now the card shows how long it has waited, the mod reminds Claude after 15 minutes (all waiting runs in one prompt, at most twice per run), marks the card stale after 2 hours, and offers `[ให้ Claude ตรวจ]` and, when stale, `[ปิดการ์ด]`. The commander policy says every finished run ends with accept, reject or agent-close. Mod 0.9.0.
 - **A PATH test failed on Linux and macOS** (`test_add_expands_variables_for_comparison`): PATH entries are compared with Windows `%VAR%` expansion (`ntpath.expandvars`) on every OS, not the host's.
 - **Stale baselines in CLAUDE.md and AGENTS.md** (363 tests): now 740. CLAUDE.md lists the dashboard's `/api/quota`.
 - **The pane header fell apart vertically** ("ช่าง", the slot squares and "1/5" on separate lines) when it was one column wider than the pane: every text in the row wrapped on its own. The row now keeps a column to spare and truncates instead of wrapping.

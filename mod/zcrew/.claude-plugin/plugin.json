@@ -1,6 +1,6 @@
 {
   "name": "zcrew",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "author": { "name": "b9b4ymiN" },
   "description": "Watches ZCode and Codex worker runs for Claude Code: waits so the model does not, shows a sci-fi HUD of usage and the crew, shows what each worker was told round by round with its DoD, runs zcrew gate and wakes Claude when work is ready to review.",
   "types": "./types/index.d.ts",

@@ -38,7 +38,7 @@ const WORDS = {
     paneContext: 'บริบท', paneEdit: 'แก้', paneRun: 'รัน', paneLast: 'ล่าสุด', paneFiles: 'ไฟล์', paneTimes: 'ครั้ง',
     hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'ชน', hudStop: 'ชนลิมิตก่อนรีเซ็ต · หยุดส่งงานใหม่',
     hudAtReset: 'ถึงรีเซ็ต ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'TODAY', hudNoUsage: 'ยังไม่มีข้อมูล usage',
-    orders: 'คำสั่ง', close: 'ปิด', prev: 'ก่อน', next: 'ถัดไป', correction: 'ข้อความแก้งาน', firstContract: 'คำสั่งแรก',
+    orders: 'คำสั่ง', close: 'ปิด', reviewNow: 'ให้ Claude ตรวจ', dismiss: 'ปิดการ์ด', stale: 'ค้าง', hours: 'ชม.', prev: 'ก่อน', next: 'ถัดไป', correction: 'ข้อความแก้งาน', firstContract: 'คำสั่งแรก',
     notKept: '(ไม่ได้เก็บไว้: run นี้เริ่มก่อน zcrew จะเก็บคำสั่งทุกรอบ)', notGated: 'ยังไม่ได้ gate',
     moreLines: 'บรรทัดเพิ่ม', loading: 'กำลังโหลด contract…', noContract: 'อ่าน contract ไม่ได้',
     v1: '(contract v1: ไม่ได้ระบุ)',
@@ -62,7 +62,7 @@ const WORDS = {
     paneContext: 'context', paneEdit: 'edit', paneRun: 'run', paneLast: 'last', paneFiles: 'files', paneTimes: 'runs',
     hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'hits', hudStop: 'hits the limit before reset · stop new work',
     hudAtReset: 'at reset ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'TODAY', hudNoUsage: 'no usage data yet',
-    orders: 'orders', close: 'close', prev: 'prev', next: 'next', correction: 'correction', firstContract: 'first contract',
+    orders: 'orders', close: 'close', reviewNow: 'review now', dismiss: 'dismiss', stale: 'stale', hours: 'h', prev: 'prev', next: 'next', correction: 'correction', firstContract: 'first contract',
     notKept: '(not kept: this run started before zcrew kept every round)', notGated: 'not gated yet',
     moreLines: 'more lines', loading: 'loading the contract…', noContract: 'cannot read the contract',
     v1: '(v1 contract: none named)',
@@ -352,9 +352,12 @@ export function detailOf(run: RunView, now: number, boxMs: number, lang: Lang): 
     if (run.stalled) return `${w.silent} ${minutes(now - (run.lastChangeAt ?? run.startedAt))} ${lang === 'th' ? w.min : 'min'}`
     if (run.status === 'background') return `${w.lingering} ${run.background?.length ?? ''}`.trim()
     if (run.status !== 'completed') return run.failure ? failureLabel(run.failure, lang) : `${w.failed} (${run.status})`
-    return `${w.gateFail}: ${run.gate?.summary ?? ''}`.trim()
+    return `${w.gateFail}: ${run.gate?.summary ?? ''}`.trim() + waitText(run, now, lang)
   }
-  if (stage === 'review') return run.gate ? `${w.gatePass} · ${w.waitClaude}` : w.waitClaude
+  if (stage === 'review') {
+    const waiting = `${w.waitClaude}${waitText(run, now, lang)}`
+    return run.gate ? `${w.gatePass} · ${waiting}` : waiting
+  }
   return stage === 'accepted' ? w.accepted : w.rejected
 }
 
@@ -1108,4 +1111,54 @@ export function idleRows(today: TodayView | undefined, now: number, lang: Lang, 
     ])
   }
   return rows
+}
+
+// --- runs that wait for the commander's verdict -------------------------------------------------
+// A finished run leaves the board only when Claude records `zcrew gate RUN --accept/--reject` or calls
+// agent-close. The first wake can be missed (Claude busy, or it reviewed without recording), so the
+// card would wait for the rest of the session: the mod reminds Claude again, shows how long the run has
+// waited, and calls it stale after REVIEW_STALE_MS so the person can act on it.
+
+export const REVIEW_NUDGE_MS = 15 * 60_000 // a reminder after this long without a verdict
+export const REVIEW_NUDGES = 2 // reminders per run, at most
+export const REVIEW_STALE_MS = 2 * 60 * 60_000 // after this long the card says it is stale
+
+/** A finished run Claude was woken for and that still has no verdict: passed the gate, or failed it. */
+export function waitsForVerdict(run: RunView, now: number, boxMs: number): boolean {
+  if (run.verdict || run.woke !== true || run.endedAt === undefined) return false
+  const stage = stageOf(run, now, boxMs)
+  return stage === 'review' || (stage === 'attention' && run.status === 'completed' && !run.stalled)
+}
+
+export function isStaleReview(run: RunView, now: number, boxMs: number): boolean {
+  return waitsForVerdict(run, now, boxMs) && now - (run.endedAt ?? now) >= REVIEW_STALE_MS
+}
+
+/** ` 23 นาที` while a run waits for its verdict, ` · ค้าง 2 ชม.` once stale; empty otherwise. */
+export function waitText(run: RunView, now: number, lang: Lang): string {
+  if (run.verdict || run.endedAt === undefined || run.woke !== true || run.status !== 'completed') return ''
+  const waited = now - run.endedAt
+  const w = words(lang)
+  if (waited >= REVIEW_STALE_MS) return ` · ${w.stale} ${Math.floor(waited / 3_600_000)} ${w.hours}`
+  return waited >= 60_000 ? ` ${minutes(waited)} ${lang === 'th' ? 'นาที' : 'min'}` : ''
+}
+
+/** The runs a reminder is due for: still waiting, under REVIEW_NUDGES reminders, the last one long enough ago. */
+export function nudgeDue(runs: RunView[], now: number, boxMs: number, everyMs = REVIEW_NUDGE_MS): RunView[] {
+  return runs.filter(run => waitsForVerdict(run, now, boxMs)
+    && (run.nudges ?? 0) < REVIEW_NUDGES
+    && now - (run.nudgedAt ?? run.endedAt ?? now) >= everyMs)
+}
+
+/** The reminder prompt (English: it is for the model): every waiting run, and how to close each. */
+export function nudgeMessage(waiting: RunView[], now: number): string {
+  const lines = ['[zcrew] These worker runs finished but still wait for your decision; the user sees them as waiting until you record one:']
+  for (const run of waiting) {
+    const gate = run.worker === 'codex' ? 'zcrew cx gate' : 'zcrew gate'
+    const id = recordIdOf(run)
+    const state = run.gate ? `gate MECHANICAL ${run.gate.mechanical}${run.gate.dod ? `, ${dodText(run.gate.dod)}` : ''}` : 'gate not run yet'
+    lines.push(`- ${run.runId} "${run.title}": waiting ${minutes(now - (run.endedAt ?? now))} min; ${state}. Record it: \`${gate} ${id} --accept "..."\` or \`--reject "..."\`.`)
+  }
+  lines.push('If you already reviewed one, record the verdict now. If you are dropping one, call agent-close on it. If one is not yours to decide, tell the user.')
+  return lines.join('\n')
 }
