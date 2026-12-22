@@ -2,7 +2,9 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
-## Unreleased
+## 0.18.0 — 2026-12-22
+
+The zcrew mod (0.9.0) no longer leaves finished runs hanging at "รอ Claude ตัดสิน", shows useful numbers while idle, and draws symbols Windows terminals can show. The repo gets CI on Windows and Ubuntu, and Python 3.11 is now required.
 
 ### Added
 
