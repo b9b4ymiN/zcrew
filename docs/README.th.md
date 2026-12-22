@@ -66,7 +66,7 @@ Claude ตรวจเอง: git diff + รัน test/build เอง
 | Windows | 10/11 | — |
 | ZCode Desktop | **3.14.0** (เวอร์ชันที่ทดสอบแล้ว) และ login ด้วย **Z.ai individual GLM Coding Plan** แล้ว | เปิดแอป ZCode แล้วลองสั่งงานได้ |
 | Claude Code | ติดตั้งและ login แล้ว | `claude --version` |
-| Python | 3.10 ขึ้นไป อยู่ใน PATH ในชื่อ `python` | `python --version` |
+| Python | 3.11 ขึ้นไป อยู่ใน PATH ในชื่อ `python` | `python --version` |
 | Git | อะไรก็ได้ที่ไม่เก่ามาก | `git --version` |
 | อินเทอร์เน็ต | ใช้ตอนติดตั้ง เพื่อ clone `coder-mcp-bridge` จาก GitHub | — |
 
@@ -90,7 +90,7 @@ irm https://raw.githubusercontent.com/b9b4ymiN/zcrew/main/get.ps1 | iex
 
 คำสั่งนี้ทำให้ครบในครั้งเดียว:
 
-1. เช็คว่ามีของครบ ได้แก่ git, Python 3.10 ขึ้นไป, Claude Code และ ZCode Desktop ถ้าขาดอะไรจะบอกเป็นรายการ พร้อมบอกว่าไปหาได้จากที่ไหน
+1. เช็คว่ามีของครบ ได้แก่ git, Python 3.11 ขึ้นไป, Claude Code และ ZCode Desktop ถ้าขาดอะไรจะบอกเป็นรายการ พร้อมบอกว่าไปหาได้จากที่ไหน
 2. ดึง repo ไปไว้ที่ `~/.zcrew/src`
 3. ถ้า ZCode CLI ยังไม่ได้เลือก model จะคัดลอกการตั้งค่า Coding Plan (รวม API key) จากแอป ZCode ให้เอง ไฟล์เดิมจะถูกสำรองเป็น `.bak` และ key อยู่แค่ในเครื่องคุณ
 4. clone `coder-mcp-bridge` ไปที่ `~/.zcode-commander/coder-mcp-bridge` โดย **pin ไว้ที่ commit ที่ทดสอบแล้ว**

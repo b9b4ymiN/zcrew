@@ -4,7 +4,7 @@ This is an opt-in worker adapter. It does not replace ZCode, Codex, or `coder-mc
 The adapter drives Google's official `agy acp` over the open [Agent Client Protocol](https://agentclientprotocol.com/),
 using the [Python ACP SDK](https://github.com/agentclientprotocol/python-sdk) as an **optional** dependency.
 
-## Prerequisites (Windows / Python 3.10+)
+## Prerequisites (Windows / Python 3.11+)
 
 1. Install official Antigravity CLI **1.5.5 or newer** and confirm `agy acp --help` works.
 2. Run `agy` interactively once to sign in. A CLI installation alone does **not** mean the account can run an ACP turn.

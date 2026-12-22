@@ -2,6 +2,27 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
+## Unreleased
+
+### Added
+
+- **CI.** `zcrew-ci` runs the Python tests on Windows and Ubuntu (Python 3.11 and 3.12) and the mod's model tests (bun) on every pull request and push to main. `mod/zcrew/tests/zcrew-model-test.sh` runs the model tests outside Claude Code.
+- **Pull request template** with the definition of done, and release steps in CLAUDE.md.
+- **Idle pane.** With no worker running, the zcrew pane shows the last 24 hours for the session folder (done, first pass, failed) and the three newest finished tasks, instead of an empty board. It reads `zcrew stats --days 1 --json` at most every 5 minutes, and again soon after a run ends.
+- **`glyphs` option for the mod** (`auto` | `full` | `safe` | `ascii`). VS Code's terminal font on Windows lacks some HUD symbols and draws them as empty boxes or a wrong sign (◻, ◎ shown as €). `auto`, the default, uses `safe` on Windows: symbols from the WGL4 set Windows terminal fonts carry. `ascii` keeps to plain ASCII.
+
+### Changed
+
+- **Python 3.11 or newer is required** (was 3.10). The installer's Codex step (`codex_config.py apply`, which sets the MCP timeouts in `~/.codex/config.toml`) reads TOML with `tomllib`, which exists only from Python 3.11, so on 3.10 it failed to import; `get.ps1`, the installer and the docs now say 3.11.
+
+### Fixed
+
+- **Runs hung at "รอ Claude ตัดสิน".** The mod woke Claude once per finished run; if Claude was busy, or reviewed without recording a verdict, the card waited for the rest of the session. Now the card shows how long it has waited, the mod reminds Claude after 15 minutes (the runs that are due in one prompt, at most twice per run, never for a stale card), marks the card stale after 2 hours, and offers `[ให้ Claude ตรวจ]` and, when stale, `[ปิดการ์ด]`. The commander policy says every finished run ends with accept, reject or agent-close. Mod 0.9.0.
+- **A Codex test failed on Windows runners** whose temp folder is an 8.3 short path (`RUNNER~1`): the test now compares against the resolved long path, as `zcrew cx` reports it.
+- **A PATH test failed on Linux and macOS** (`test_add_expands_variables_for_comparison`): PATH entries are compared with Windows `%VAR%` expansion (`ntpath.expandvars`) on every OS, not the host's.
+- **Stale baselines in CLAUDE.md and AGENTS.md** (363 tests): now 740. CLAUDE.md lists the dashboard's `/api/quota`.
+- **The pane header fell apart vertically** ("ช่าง", the slot squares and "1/5" on separate lines) when it was one column wider than the pane: every text in the row wrapped on its own. The row now keeps a column to spare and truncates instead of wrapping.
+
 ## 0.17.1 — 2026-12-20
 
 Workers can use models released after the ZCode installer, like GLM-5.4.

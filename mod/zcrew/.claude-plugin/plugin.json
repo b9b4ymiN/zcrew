@@ -1,6 +1,6 @@
 {
   "name": "zcrew",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "author": { "name": "b9b4ymiN" },
   "description": "Watches ZCode and Codex worker runs for Claude Code: waits so the model does not, shows a sci-fi HUD of usage and the crew, shows what each worker was told round by round with its DoD, runs zcrew gate and wakes Claude when work is ready to review.",
   "types": "./types/index.d.ts",
@@ -41,6 +41,13 @@
       "title": "zcrew.py path",
       "description": "Full path of zcrew.py; empty means ZCREW_HOME or ~/.zcrew, then src/scripts/zcrew.py.",
       "default": ""
+    },
+    "glyphs": {
+      "type": "string",
+      "title": "Symbols",
+      "description": "Symbols the HUD draws. auto: safe on Windows (VS Code's terminal font lacks some, which show as empty boxes or a wrong sign), full elsewhere; full: every symbol; safe: symbols Windows terminal fonts carry; ascii: plain ASCII symbols (Thai text stays).",
+      "default": "auto",
+      "options": ["auto", "full", "safe", "ascii"]
     }
   }
 }

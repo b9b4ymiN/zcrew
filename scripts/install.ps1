@@ -70,8 +70,8 @@ switch ($Commander) {
 $useClaude = [bool]$claude -and ($Commander -ne 'codex')
 $useCodex = [bool]$codex -and ($Commander -ne 'claude')
 
-& $python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"
-if ($LASTEXITCODE -ne 0) { throw "Python 3.10 or newer is required ($python)." }
+& $python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"
+if ($LASTEXITCODE -ne 0) { throw "Python 3.11 or newer is required ($python)." }
 
 New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $PolicyDir | Out-Null

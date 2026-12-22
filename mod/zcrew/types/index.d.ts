@@ -60,6 +60,9 @@ export type RunView = {
   backgroundSince?: number
   /** Live activity of a running worker, refreshed by the tick from `zcrew show`. */
   live?: Live
+  /** Reminders sent to Claude for a finished run that still waits for its verdict, and when the last one went. */
+  nudges?: number
+  nudgedAt?: number
 }
 
 /** The contract viewer's state: which run's contract is open, which round, and what `zcrew contract` returned. */

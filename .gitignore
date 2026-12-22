@@ -5,3 +5,6 @@ __pycache__/
 
 # written by Claude Code when it loads the mod from this folder
 mod/zcrew/.claude-plugin/types/
+
+# zcrew-model-test.sh writes a stand-in for claude-code/testing here
+node_modules/

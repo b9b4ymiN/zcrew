@@ -4,7 +4,8 @@ import type { RunView } from '../types'
 import type { Seg, UsageSample, UsageView } from '../hooks/model'
 import {
   BURN_WINDOW_MS, addSample, bigNumber, burnRate, clockOf, contractRows, countdown, crewStatusText, dodMarks, dodOf, dodText, hudRows, hudStatusText,
-  parseContractView, pickRound, ring, runwayOf, widthOf,
+  REVIEW_NUDGE_MS, REVIEW_NUDGES, REVIEW_STALE_MS, isStaleReview, nudgeDue, nudgeMessage, waitText, waitsForVerdict,
+  glyphModeOf, glyphSample, glyphSegs, glyphText, idleRows, parseContractView, pickRound, ring, runwayOf, todayOf, widthOf,
 } from '../hooks/model'
 import {
   BACKGROUND_GRACE_MS, OBSERVE_ERRORS_TO_FAIL, CONTEXT_WARN_PERCENT, STALL_MS, activityOf, agoText, bandLines, bandRows, bandVisible, boxFromConfig, boxOf, capText,
@@ -816,3 +817,128 @@ describe('DoD and the contract viewer', () => {
     expect(out[out.length - 1]).toBe('… 40 more lines (zcrew contract r --round 1)')
   })
 })
+
+describe('glyphs and the idle pane', () => {
+  const full = '✓ ✗ ▶ ▲ ⏸ ◎ ◇ ↩ ⚠ ◆ ◢ ◼◻ ▰▱ █░ ▀ ●○ ━ ┃ │ ⟳ ↻ ⏱ ◧ ◷ ✎ · — … → ≈'
+
+  test('auto is safe on Windows and full elsewhere; a set value wins', () => {
+    expect(glyphModeOf(undefined, true)).toBe('safe')
+    expect(glyphModeOf('auto', false)).toBe('full')
+    expect(glyphModeOf('ascii', true)).toBe('ascii')
+    expect(glyphModeOf('full', true)).toBe('full')
+    expect(glyphModeOf('bogus', false)).toBe('full')
+  })
+
+  test('full changes nothing', () => {
+    expect(glyphText(full, 'full')).toBe(full)
+    expect(glyphSample('full')).toBe(full)
+  })
+
+  test('safe swaps the symbols Windows terminal fonts lack, keeps Thai and the rest', () => {
+    expect(glyphText('◎ รอ Claude ตัดสิน', 'safe')).toBe('• รอ Claude ตัดสิน')
+    expect(glyphText('◼◼◻◻◻ 2/5', 'safe')).toBe('■■□□□ 2/5')
+    expect(glyphText('━ USAGE ━━', 'safe')).toBe('─ USAGE ──')
+    expect(glyphText('DoD ✓✓✗○◇', 'safe')).toBe('DoD √√×○◊')
+    // nothing outside WGL4 is left: every symbol the mod draws has a safe stand-in
+    const safe = glyphSample('safe')
+    for (const ch of ['✓', '✗', '▶', '⏸', '◎', '◇', '↩', '⚠', '◆', '◢', '◼', '◻', '▰', '▱', '━', '┃', '⟳', '↻', '⏱', '◧', '◷', '✎']) {
+      expect(safe.includes(ch)).toBe(false)
+    }
+  })
+
+  test('ascii leaves only ASCII (and Thai)', () => {
+    const out = glyphText(full + ' ไทย', 'ascii')
+    expect([...out.replace(/[\u0E00-\u0E7F]/g, '')].every(ch => ch.charCodeAt(0) < 128)).toBe(true)
+    expect(glyphText('◎ งาน', 'ascii')).toBe('o งาน')
+  })
+
+  test('segments keep their colors', () => {
+    expect(glyphSegs([{ text: '✓', color: 'success' }], 'safe')).toEqual([{ text: '√', color: 'success' }])
+  })
+
+  const stats = JSON.stringify({
+    summary: { finished: 4, first_pass: 3, failed: 1, unfinished: 1, errors: 7 },
+    tasks: [
+      { title: 'Old task', status: 'completed', ended_ms: 1_000, corrections: 0 },
+      { title: 'Newest task\nsecond line', status: 'failed', ended_ms: NOW - 120_000, corrections: 1 },
+      { title: 'Running', status: 'running', ended_ms: NOW, corrections: 0 },
+      { title: 'Middle', status: 'completed', ended_ms: NOW - 600_000, corrections: 2 },
+    ],
+  })
+
+  test('today comes from zcrew stats: totals, and the three newest finished tasks', () => {
+    const today = todayOf(stats)!
+    expect(today.finished).toBe(4)
+    expect(today.firstPass).toBe(3)
+    expect(today.recent.map(t => t.title)).toEqual(['Newest task', 'Middle', 'Old task'])
+    expect(todayOf('not json')).toBeUndefined()
+    expect(todayOf('{"tasks":[]}')).toBeUndefined()
+  })
+
+  test('the idle block: one totals row, then a row per recent task, all within the width', () => {
+    const rows = idleRows(todayOf(stats), NOW, 'en', 40).map(r => r.map(s => s.text).join(''))
+    expect(rows[0]).toBe('done 4 · first pass 75% · failed 1')
+    expect(rows[1].startsWith('✗ Newest task')).toBe(true)
+    expect(rows[1]).toContain('R2')
+    expect(rows.length).toBe(4)
+    for (const row of rows) expect(widthOf(row)).toBeLessThanOrEqual(40)
+    expect(idleRows(undefined, NOW, 'th', 40)[0][0].text).toBe('ยังไม่มีสถิติ 24 ชม.ล่าสุด')
+    expect(idleRows(todayOf(JSON.stringify({ summary: { finished: 0, unfinished: 0 }, tasks: [] })), NOW, 'en', 40)[0][0].text)
+      .toBe('no worker tasks in this folder in 24 hours')
+  })
+})
+
+describe('runs waiting for the verdict', () => {
+  const done = (over: Partial<RunView>) => run({ status: 'completed', woke: true, endedAt: NOW - 20 * 60_000, gate: { mechanical: 'PASS', summary: '' }, ...over })
+
+  test('a woken, finished run without a verdict waits; a recorded or closed one does not', () => {
+    expect(waitsForVerdict(done({}), NOW, BOX)).toBe(true)
+    expect(waitsForVerdict(done({ gate: { mechanical: 'FAIL', summary: 'scope' } }), NOW, BOX)).toBe(true)
+    expect(waitsForVerdict(done({ verdict: 'accept' }), NOW, BOX)).toBe(false)
+    expect(waitsForVerdict(done({ verdict: 'closed' }), NOW, BOX)).toBe(false)
+    expect(waitsForVerdict(done({ woke: false }), NOW, BOX)).toBe(false) // the first wake is still pending
+    expect(waitsForVerdict(done({ status: 'failed' }), NOW, BOX)).toBe(false) // a failed run is not a review
+    expect(waitsForVerdict(run({}), NOW, BOX)).toBe(false)
+  })
+
+  test('reminders: after REVIEW_NUDGE_MS, then again after another, at most REVIEW_NUDGES', () => {
+    expect(nudgeDue([done({ endedAt: NOW - REVIEW_NUDGE_MS + 1 })], NOW, BOX)).toEqual([])
+    expect(nudgeDue([done({})], NOW, BOX).length).toBe(1)
+    expect(nudgeDue([done({ nudges: 1, nudgedAt: NOW - 60_000 })], NOW, BOX)).toEqual([])
+    expect(nudgeDue([done({ nudges: 1, nudgedAt: NOW - REVIEW_NUDGE_MS })], NOW, BOX).length).toBe(1)
+    expect(nudgeDue([done({ nudges: REVIEW_NUDGES, nudgedAt: 0 })], NOW, BOX)).toEqual([])
+    // a stale card is the person's: no prompt for it, e.g. right after a resumed session
+    expect(nudgeDue([done({ endedAt: NOW - REVIEW_STALE_MS })], NOW, BOX)).toEqual([])
+  })
+
+  test('stale after REVIEW_STALE_MS, and the wait shows in the detail', () => {
+    expect(isStaleReview(done({}), NOW, BOX)).toBe(false)
+    const old = done({ endedAt: NOW - REVIEW_STALE_MS - 60_000 })
+    expect(isStaleReview(old, NOW, BOX)).toBe(true)
+    expect(waitText(done({}), NOW, 'th')).toBe('20 นาที · ')
+    expect(waitText(old, NOW, 'en')).toBe('stale 2 h · ')
+    // the wait comes first, so a narrow pane cuts the end of the line, not the wait
+    expect(detailOf(done({}), NOW, BOX, 'th')).toBe('20 นาที · ตรวจอัตโนมัติผ่าน · รอ Claude ตัดสิน')
+    expect(detailOf(done({ gate: { mechanical: 'FAIL', summary: 'scope' } }), NOW, BOX, 'en')).toBe('20 min · gate failed: scope')
+    expect(detailOf(done({ verdict: 'accept' }), NOW, BOX, 'en')).toBe('accepted')
+  })
+
+  test('the reminder names every waiting run and how to record its verdict', () => {
+    const text = nudgeMessage([done({}), done({ runId: 'run_2', title: 'Other', worker: 'codex' })], NOW)
+    expect(text).toContain('run_1 "Hero section": waiting 20 min')
+    expect(text).toContain('`zcrew gate run_1 --accept "..."`')
+    expect(text).toContain('`zcrew cx gate run_2 --accept "..."`')
+    expect(text).toContain('agent-close')
+    expect(text).not.toContain('more finished run')
+    expect(nudgeMessage([done({})], NOW, 2)).toContain('(2 more finished run(s) also wait for your decision.)')
+  })
+
+  test('the Codex poll keeps the reminders already sent', () => {
+    const card = done({ runId: 'cx_1', worker: 'codex', status: 'completed', nudges: 1, nudgedAt: NOW - 60_000 })
+    const merged = mergeCodex({ cx_1: card }, { runs: [{ runId: 'cx_1', status: 'completed', title: 'Hero section' }] }, NOW)
+    expect(merged.cx_1.nudges).toBe(1)
+    expect(merged.cx_1.nudgedAt).toBe(NOW - 60_000)
+    expect(nudgeDue([merged.cx_1], NOW, BOX)).toEqual([])
+  })
+})
+
