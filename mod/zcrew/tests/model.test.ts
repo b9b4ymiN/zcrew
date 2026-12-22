@@ -930,7 +930,7 @@ describe('runs waiting for the verdict', () => {
     expect(text).toContain('`zcrew cx gate run_2 --accept "..."`')
     expect(text).toContain('agent-close')
     expect(text).not.toContain('more finished run')
-    expect(nudgeMessage([done({})], NOW, 2)).toContain('(2 more finished run(s) wait too; you were reminded about them already.)')
+    expect(nudgeMessage([done({})], NOW, 2)).toContain('(2 more finished run(s) also wait for your decision.)')
   })
 
   test('the Codex poll keeps the reminders already sent', () => {

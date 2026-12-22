@@ -1162,7 +1162,7 @@ export function nudgeMessage(waiting: RunView[], now: number, others = 0): strin
     const state = run.gate ? `gate MECHANICAL ${run.gate.mechanical}${run.gate.dod ? `, ${dodText(run.gate.dod)}` : ''}` : 'gate not run yet'
     lines.push(`- ${run.runId} "${run.title}": waiting ${minutes(now - (run.endedAt ?? now))} min; ${state}. Record it: \`${gate} ${id} --accept "..."\` or \`--reject "..."\`.`)
   }
-  if (others > 0) lines.push(`(${others} more finished run(s) wait too; you were reminded about them already.)`)
+  if (others > 0) lines.push(`(${others} more finished run(s) also wait for your decision.)`)
   lines.push('If you already reviewed one, record the verdict now. If you are dropping one, call agent-close on it. If one is not yours to decide, tell the user.')
   return lines.join('\n')
 }

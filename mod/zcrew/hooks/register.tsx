@@ -682,7 +682,7 @@ export const register: Register = (on, options) => {
         {list.length === 0 ? <Text dimColor>{w.none}</Text> : null}
         {paneSections(list, now, ctx.boxMs).map((group, gi) => (
           <Box key={group.key} flexDirection="column" marginTop={gi > 0 ? 1 : 0}>
-            <Text color="subtle">· {titles[group.key]}</Text>
+            <Text color="subtle">{gx(`· ${titles[group.key]}`)}</Text>
             {group.runs.map(run => {
               const stage = stageOf(run, now, ctx.boxMs)
               const title = `${run.worker === 'codex' ? 'Codex · ' : ''}${run.title}${run.round ? ` · R${run.round + 1}` : ''}`
