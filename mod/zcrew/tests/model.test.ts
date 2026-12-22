@@ -4,7 +4,7 @@ import type { RunView } from '../types'
 import type { Seg, UsageSample, UsageView } from '../hooks/model'
 import {
   BURN_WINDOW_MS, addSample, bigNumber, burnRate, clockOf, contractRows, countdown, crewStatusText, dodMarks, dodOf, dodText, hudRows, hudStatusText,
-  parseContractView, pickRound, ring, runwayOf, widthOf,
+  glyphModeOf, glyphSample, glyphSegs, glyphText, idleRows, parseContractView, pickRound, ring, runwayOf, todayOf, widthOf,
 } from '../hooks/model'
 import {
   BACKGROUND_GRACE_MS, OBSERVE_ERRORS_TO_FAIL, CONTEXT_WARN_PERCENT, STALL_MS, activityOf, agoText, bandLines, bandRows, bandVisible, boxFromConfig, boxOf, capText,
@@ -816,3 +816,74 @@ describe('DoD and the contract viewer', () => {
     expect(out[out.length - 1]).toBe('… 40 more lines (zcrew contract r --round 1)')
   })
 })
+
+describe('glyphs and the idle pane', () => {
+  const full = '✓ ✗ ▶ ▲ ⏸ ◎ ◇ ↩ ⚠ ◆ ◢ ◼◻ ▰▱ █░ ▀ ●○ ━ ┃ │ ⟳ ↻ ⏱ ◧ ◷ ✎ · — … → ≈'
+
+  test('auto is safe on Windows and full elsewhere; a set value wins', () => {
+    expect(glyphModeOf(undefined, true)).toBe('safe')
+    expect(glyphModeOf('auto', false)).toBe('full')
+    expect(glyphModeOf('ascii', true)).toBe('ascii')
+    expect(glyphModeOf('full', true)).toBe('full')
+    expect(glyphModeOf('bogus', false)).toBe('full')
+  })
+
+  test('full changes nothing', () => {
+    expect(glyphText(full, 'full')).toBe(full)
+    expect(glyphSample('full')).toBe(full)
+  })
+
+  test('safe swaps the symbols Windows terminal fonts lack, keeps Thai and the rest', () => {
+    expect(glyphText('◎ รอ Claude ตัดสิน', 'safe')).toBe('• รอ Claude ตัดสิน')
+    expect(glyphText('◼◼◻◻◻ 2/5', 'safe')).toBe('■■□□□ 2/5')
+    expect(glyphText('━ USAGE ━━', 'safe')).toBe('─ USAGE ──')
+    expect(glyphText('DoD ✓✓✗○◇', 'safe')).toBe('DoD √√×○◊')
+    // nothing outside WGL4 is left: every symbol the mod draws has a safe stand-in
+    const safe = glyphSample('safe')
+    for (const ch of ['✓', '✗', '▶', '⏸', '◎', '◇', '↩', '⚠', '◆', '◢', '◼', '◻', '▰', '▱', '━', '┃', '⟳', '↻', '⏱', '◧', '◷', '✎']) {
+      expect(safe.includes(ch)).toBe(false)
+    }
+  })
+
+  test('ascii leaves only ASCII (and Thai)', () => {
+    const out = glyphText(full + ' ไทย', 'ascii')
+    expect([...out.replace(/[\u0E00-\u0E7F]/g, '')].every(ch => ch.charCodeAt(0) < 128)).toBe(true)
+    expect(glyphText('◎ งาน', 'ascii')).toBe('o งาน')
+  })
+
+  test('segments keep their colors', () => {
+    expect(glyphSegs([{ text: '✓', color: 'success' }], 'safe')).toEqual([{ text: '√', color: 'success' }])
+  })
+
+  const stats = JSON.stringify({
+    summary: { finished: 4, first_pass: 3, failed: 1, unfinished: 1, errors: 7 },
+    tasks: [
+      { title: 'Old task', status: 'completed', ended_ms: 1_000, corrections: 0 },
+      { title: 'Newest task\nsecond line', status: 'failed', ended_ms: NOW - 120_000, corrections: 1 },
+      { title: 'Running', status: 'running', ended_ms: NOW, corrections: 0 },
+      { title: 'Middle', status: 'completed', ended_ms: NOW - 600_000, corrections: 2 },
+    ],
+  })
+
+  test('today comes from zcrew stats: totals, and the three newest finished tasks', () => {
+    const today = todayOf(stats)!
+    expect(today.finished).toBe(4)
+    expect(today.firstPass).toBe(3)
+    expect(today.recent.map(t => t.title)).toEqual(['Newest task', 'Middle', 'Old task'])
+    expect(todayOf('not json')).toBeUndefined()
+    expect(todayOf('{"tasks":[]}')).toBeUndefined()
+  })
+
+  test('the idle block: one totals row, then a row per recent task, all within the width', () => {
+    const rows = idleRows(todayOf(stats), NOW, 'en', 40).map(r => r.map(s => s.text).join(''))
+    expect(rows[0]).toBe('done 4 · first pass 75% · failed 1')
+    expect(rows[1].startsWith('✗ Newest task')).toBe(true)
+    expect(rows[1]).toContain('R2')
+    expect(rows.length).toBe(4)
+    for (const row of rows) expect(widthOf(row)).toBeLessThanOrEqual(40)
+    expect(idleRows(undefined, NOW, 'th', 40)[0][0].text).toBe('ยังไม่มีสถิติวันนี้')
+    expect(idleRows(todayOf(JSON.stringify({ summary: { finished: 0, unfinished: 0 }, tasks: [] })), NOW, 'en', 40)[0][0].text)
+      .toBe('no worker tasks in this folder today')
+  })
+})
+

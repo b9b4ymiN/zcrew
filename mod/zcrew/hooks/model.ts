@@ -37,7 +37,7 @@ const WORDS = {
     paneWorking: 'กำลังทำ', paneAttention: 'ต้องดู', paneReview: 'รอตรวจ', paneDone: 'เสร็จแล้ว',
     paneContext: 'บริบท', paneEdit: 'แก้', paneRun: 'รัน', paneLast: 'ล่าสุด', paneFiles: 'ไฟล์', paneTimes: 'ครั้ง',
     hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'ชน', hudStop: 'ชนลิมิตก่อนรีเซ็ต · หยุดส่งงานใหม่',
-    hudAtReset: 'ถึงรีเซ็ต ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudNoUsage: 'ยังไม่มีข้อมูล usage',
+    hudAtReset: 'ถึงรีเซ็ต ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'TODAY', hudNoUsage: 'ยังไม่มีข้อมูล usage',
     orders: 'คำสั่ง', close: 'ปิด', prev: 'ก่อน', next: 'ถัดไป', correction: 'ข้อความแก้งาน', firstContract: 'คำสั่งแรก',
     notKept: '(ไม่ได้เก็บไว้: run นี้เริ่มก่อน zcrew จะเก็บคำสั่งทุกรอบ)', notGated: 'ยังไม่ได้ gate',
     moreLines: 'บรรทัดเพิ่ม', loading: 'กำลังโหลด contract…', noContract: 'อ่าน contract ไม่ได้',
@@ -61,7 +61,7 @@ const WORDS = {
     paneWorking: 'Working', paneAttention: 'Needs you', paneReview: 'To review', paneDone: 'Done',
     paneContext: 'context', paneEdit: 'edit', paneRun: 'run', paneLast: 'last', paneFiles: 'files', paneTimes: 'runs',
     hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'hits', hudStop: 'hits the limit before reset · stop new work',
-    hudAtReset: 'at reset ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudNoUsage: 'no usage data yet',
+    hudAtReset: 'at reset ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'TODAY', hudNoUsage: 'no usage data yet',
     orders: 'orders', close: 'close', prev: 'prev', next: 'next', correction: 'correction', firstContract: 'first contract',
     notKept: '(not kept: this run started before zcrew kept every round)', notGated: 'not gated yet',
     moreLines: 'more lines', loading: 'loading the contract…', noContract: 'cannot read the contract',
@@ -1014,6 +1014,98 @@ export function contractRows(view: ContractView, round: number | undefined, widt
       if (lines.length > maxText) line(`… ${lines.length - maxText} ${w.moreLines} (zcrew contract ${view.run} --round ${pick.round})`, { dim: true })
       if (pick.truncated) line('… (cut at 64000 characters)', { dim: true })
     }
+  }
+  return rows
+}
+
+// --- glyphs: a terminal font without a symbol draws an empty box or a wrong sign -------------
+// (seen in VS Code's terminal on Windows: ◻ as an empty box, ◎ as €). `safe` keeps to symbols in
+// the WGL4 set that Windows terminal fonts carry; `ascii` keeps to plain ASCII. Thai text is kept.
+
+export type GlyphMode = 'full' | 'safe' | 'ascii'
+
+const SAFE_GLYPHS: Record<string, string> = {
+  '✓': '√', '✅': '√', '✗': '×', '❌': '×', '▶': '►', '◢': '►', '◎': '•', '◇': '◊', '⏸': '…', '↩': '←',
+  '⚠': '‼', '◆': '♦', '◼': '■', '◻': '□', '▰': '■', '▱': '□', '━': '─', '┃': '│', '⟳': '→', '↻': '↕',
+  '⏱': '·', '◧': '▌', '◷': '·', '✎': '»',
+}
+
+const ASCII_GLYPHS: Record<string, string> = {
+  '√': 'v', '×': 'x', '►': '>', '•': 'o', '◊': '*', '…': '...', '←': '<', '‼': '!', '♦': '*', '■': '#', '□': '.',
+  '─': '-', '│': '|', '→': '>', '↕': 'r', '·': '.', '▌': '|', '»': '>', '▀': '"', '█': '#', '░': '.', '▲': '^',
+  '○': 'o', '●': '*', '—': '-', '≈': '~',
+}
+
+/** The userConfig `glyphs` value: `auto` (the default) means `safe` on Windows, `full` elsewhere. */
+export function glyphModeOf(option: unknown, windows: boolean): GlyphMode {
+  if (option === 'full' || option === 'safe' || option === 'ascii') return option
+  return windows ? 'safe' : 'full'
+}
+
+/** Text with every symbol swapped for one the mode can draw; `full` returns it unchanged. */
+export function glyphText(text: string, mode: GlyphMode): string {
+  if (mode === 'full' || !text) return text
+  let out = ''
+  for (const ch of text) {
+    const safe = SAFE_GLYPHS[ch] ?? ch
+    out += mode === 'ascii' ? (ASCII_GLYPHS[safe] ?? safe) : safe
+  }
+  return out
+}
+
+export function glyphSegs(segs: Seg[], mode: GlyphMode): Seg[] {
+  return mode === 'full' ? segs : segs.map(seg => ({ ...seg, text: glyphText(seg.text, mode) }))
+}
+
+/** One line for the glyph test: every symbol the mod draws, as the mode draws it. */
+export function glyphSample(mode: GlyphMode): string {
+  return glyphText('✓ ✗ ▶ ▲ ⏸ ◎ ◇ ↩ ⚠ ◆ ◢ ◼◻ ▰▱ █░ ▀ ●○ ━ ┃ │ ⟳ ↻ ⏱ ◧ ◷ ✎ · — … → ≈', mode)
+}
+
+// --- the idle pane: what is worth a look while no worker runs ---------------------------------
+
+/** Today's worker tasks in the session folder, from `zcrew stats --days 1 --json` (numbers only). */
+export type TodayView = {
+  finished: number; firstPass: number; failed: number; unfinished: number; errors: number
+  recent: { title: string; status: string; endedAt: number; corrections: number }[]
+}
+
+export function todayOf(json: unknown): TodayView | undefined {
+  const data = parseSnapshot(json)
+  const s = parseSnapshot(data?.summary)
+  if (!data || !s) return undefined
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0)
+  const tasks = Array.isArray(data.tasks) ? (data.tasks as unknown[]) : []
+  const recent = tasks
+    .map(t => parseSnapshot(t))
+    .filter((t): t is Record<string, unknown> => !!t && TERMINAL.has(String(t.status ?? '')))
+    .map(t => ({ title: String(t.title ?? '').split('\n')[0], status: String(t.status), endedAt: n(t.ended_ms), corrections: n(t.corrections) }))
+    .sort((a, b) => b.endedAt - a.endedAt)
+    .slice(0, 3)
+  return { finished: n(s.finished), firstPass: n(s.first_pass), failed: n(s.failed), unfinished: n(s.unfinished), errors: n(s.errors), recent }
+}
+
+/** The idle block: today's totals in one row, then the last three tasks with how they ended. */
+export function idleRows(today: TodayView | undefined, now: number, lang: Lang, width: number): Seg[][] {
+  const th = lang === 'th'
+  if (!today) return [[{ text: th ? 'ยังไม่มีสถิติวันนี้' : 'no stats for today yet', dim: true }]]
+  if (today.finished === 0 && today.unfinished === 0) {
+    return [[{ text: th ? 'วันนี้ยังไม่มีงานของช่างในโฟลเดอร์นี้' : 'no worker tasks in this folder today', dim: true }]]
+  }
+  const pct = today.finished ? Math.round(100 * today.firstPass / today.finished) : 0
+  const rows: Seg[][] = [[
+    { text: th ? 'เสร็จ ' : 'done ', color: 'subtle' }, { text: String(today.finished), bold: true },
+    { text: th ? ' · ผ่านรอบแรก ' : ' · first pass ', color: 'subtle' }, { text: `${pct}%`, color: levelOf(100 - pct), bold: true },
+    { text: th ? ' · ล้ม ' : ' · failed ', color: 'subtle' }, { text: String(today.failed), color: today.failed ? 'error' : undefined, bold: true },
+  ]]
+  for (const t of today.recent) {
+    const ok = t.status === 'completed'
+    const tail = ` ${agoText(now - t.endedAt, lang)}${t.corrections ? ` · R${t.corrections + 1}` : ''}`
+    rows.push([
+      { text: ok ? '✓ ' : '✗ ', color: ok ? 'success' : 'error' },
+      { text: fitText(t.title || '-', Math.max(8, width - widthOf(tail) - 3)) },
+      { text: tail, dim: true },
+    ])
   }
   return rows
 }

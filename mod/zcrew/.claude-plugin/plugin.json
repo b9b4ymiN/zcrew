@@ -41,6 +41,13 @@
       "title": "zcrew.py path",
       "description": "Full path of zcrew.py; empty means ZCREW_HOME or ~/.zcrew, then src/scripts/zcrew.py.",
       "default": ""
+    },
+    "glyphs": {
+      "type": "string",
+      "title": "Symbols",
+      "description": "Symbols the HUD draws. auto: safe on Windows (VS Code's terminal font lacks some, which show as empty boxes or a wrong sign), full elsewhere; full: every symbol; safe: symbols Windows terminal fonts carry; ascii: plain ASCII only.",
+      "default": "auto",
+      "options": ["auto", "full", "safe", "ascii"]
     }
   }
 }

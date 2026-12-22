@@ -34,11 +34,11 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { RunView, Viewer } from '../types'
 import {
   DEFAULT_CONTEXT_WINDOW, HANDS_FREE_LIMIT, SERVER, TERMINAL,
-  addSample, agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, clipRow, contextCrossed, contextPercent, contextText, contractRows, crewStatusText, detailOf, dodMarks, dodText, fitPath, fitText, fiveHourOf, gateSummary, handsFreeNote, hudRows, hudStatusText, iconOf,
-  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, recordIdOf, rule, stageColor, stageOf,
+  addSample, agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, clipRow, contextCrossed, contextPercent, contextText, contractRows, crewStatusText, detailOf, dodMarks, dodText, fitPath, fitText, fiveHourOf, gateSummary, glyphModeOf, glyphSegs, glyphText, handsFreeNote, hudRows, hudStatusText, iconOf, idleRows,
+  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, todayOf, recordIdOf, rule, stageColor, stageOf,
   titleOf, turnOver, wakeMessage, widthOf, words,
 } from './model'
-import type { CapView, Lang, PaneGroupKey, Seg, UsageSample, UsageView } from './model'
+import type { CapView, GlyphMode, Lang, PaneGroupKey, Seg, TodayView, UsageSample, UsageView } from './model'
 
 const PANE = 'zcrew'
 const CONTRACT_PANE = 'zcrew-contract'
@@ -47,6 +47,8 @@ const TICK_MS = 15_000
 const WAKE_DEBOUNCE_MS = 20_000
 const GATE_TIMEOUT_MS = 600_000
 const CAP_TIMEOUT_MS = 10_000
+const TODAY_TIMEOUT_MS = 10_000
+const TODAY_EVERY_MS = 5 * 60_000 // the idle pane's totals: at most one `zcrew stats` per 5 minutes
 const CX_TIMEOUT_MS = 10_000
 const SHOW_TIMEOUT_MS = 5_000
 // Column where the live card's row values (file, command, age) start.
@@ -58,7 +60,7 @@ const CX_EAGER_MS = 2 * 60_000
 const runs = atom({ plugin: 'zcrew', key: 'runs' } as const, {} as Record<string, RunView>)
 const viewer = atom({ plugin: 'zcrew', key: 'viewer' } as const, {} as Viewer)
 
-type Options = { language?: string; handsFree?: boolean; showUsage?: boolean; contextWindow?: number; python?: string; zcrewScript?: string }
+type Options = { language?: string; handsFree?: boolean; showUsage?: boolean; contextWindow?: number; python?: string; zcrewScript?: string; glyphs?: string }
 
 // Module state: rebuilt on reload (the runs themselves live in $.state).
 const ctx = {
@@ -87,7 +89,15 @@ const ctx = {
   sessionStartAt: undefined as number | undefined,
   cwd: undefined as string | undefined, // the session folder, for commands that take a DIR
   lastCodexFeedAt: undefined as number | undefined, // the last feed that listed runs
+  glyphOption: undefined as string | undefined,
+  glyphs: 'full' as GlyphMode, // symbols the terminal can draw: set at session start (`safe` on Windows)
+  today: undefined as TodayView | undefined, // the idle pane's totals, from `zcrew stats --days 1 --json`
+  todayAt: 0,
+  todayReading: false,
 }
+
+// Every string the mod draws or sends to the person goes through here.
+const gx = (text: string): string => glyphText(text, ctx.glyphs)
 
 async function allRuns($: EngineInterface): Promise<RunView[]> {
   return Object.values(await read($, runs))
@@ -97,7 +107,7 @@ async function refreshChrome($: EngineInterface): Promise<void> {
   const list = await allRuns($)
   const now = await $.clock.now()
   const crew = crewStatusText(list, now, ctx.boxMs, ctx.cap, ctx.lang)
-  $.ui.status(ctx.showUsage ? hudStatusText(ctx.usage, ctx.samples, now, crew, ctx.lang) : crew)
+  $.ui.status(gx(ctx.showUsage ? hudStatusText(ctx.usage, ctx.samples, now, crew, ctx.lang) : crew))
 }
 
 // Every usage reading also feeds the burn rate: the mod keeps its own 5-hour samples.
@@ -210,7 +220,7 @@ function warnContext($: EngineInterface, run: RunView, tokens: number | undefine
   const text = ctx.lang === 'th'
     ? `zcrew: ${run.title} — context ${percent}% (${k(tokens ?? 0)} จาก ${k(ctx.contextWindow)}) ควรเปิด thread ใหม่`
     : `zcrew: ${run.title} — context ${percent}% (${k(tokens ?? 0)} of ${k(ctx.contextWindow)}). Consider a fresh thread.`
-  try { $.ui.toast(text) } catch { /* no toast surface */ }
+  try { $.ui.toast(gx(text)) } catch { /* no toast surface */ }
 }
 
 async function wake($: EngineInterface): Promise<void> {
@@ -228,11 +238,11 @@ async function wake($: EngineInterface): Promise<void> {
     }
   }
   try {
-    await $.ui.notify(notifyText(ready, ctx.lang), { title: 'zcrew' })
+    await $.ui.notify(gx(notifyText(ready, ctx.lang)), { title: 'zcrew' })
   } catch {
     // notifications turned off
   }
-  if (!list.some(isActive)) $.ui.toast(`zcrew: ${words(ctx.lang).allDone} ${list.length} ${words(ctx.lang).tasks}`)
+  if (!list.some(isActive)) $.ui.toast(gx(`zcrew: ${words(ctx.lang).allDone} ${list.length} ${words(ctx.lang).tasks}`))
 }
 
 async function observe($: EngineInterface, runId: string): Promise<Record<string, unknown> | undefined> {
@@ -266,9 +276,27 @@ async function readVerdict($: EngineInterface, runId: string): Promise<string | 
 }
 
 async function scheduleWake($: EngineInterface, run: RunView, gate = true): Promise<void> {
+  ctx.todayAt = 0 // a run ended: the idle totals are out of date
   if (gate) await runGate($, run)
   ctx.wakeTimer?.cancel()
   ctx.wakeTimer = $.clock.after(WAKE_DEBOUNCE_MS, () => void wake($))
+}
+
+// The idle pane's totals: one `zcrew stats --days 1 --json` for the session folder at a time,
+// at most every TODAY_EVERY_MS (sooner once a run ends: todayAt is reset). Never throws.
+async function readToday($: EngineInterface, now: number): Promise<void> {
+  if (ctx.todayReading || now - ctx.todayAt < TODAY_EVERY_MS) return
+  ctx.todayReading = true
+  try {
+    const args = ['stats', '--days', '1', '--json', '--limit', '3']
+    const res = await $.process.run(await zcrewArgv($, ctx.cwd ? [...args, ctx.cwd] : [...args, '--all']), { timeoutMs: TODAY_TIMEOUT_MS })
+    ctx.today = todayOf(res.stdout)
+  } catch {
+    ctx.today = undefined // zcrew missing or no ZCode db: the pane says there are no stats yet
+  } finally {
+    ctx.todayAt = now
+    ctx.todayReading = false
+  }
 }
 
 // One `zcrew capacity --json` at a time: the machine-wide cap for the band,
@@ -290,8 +318,8 @@ async function readCap($: EngineInterface): Promise<void> {
       const text = ctx.lang === 'th'
         ? `zcrew: เจอ 1302 — ลดเพดานเหลือ ${ctx.cap.cap} ชั่วคราว 10 นาที`
         : `zcrew: 1302 — cap lowered to ${ctx.cap.cap} for 10 min`
-      try { $.ui.toast(text) } catch { /* no toast surface */ }
-      try { await $.ui.notify(text, { title: 'zcrew' }) } catch { /* notifications off */ }
+      try { $.ui.toast(gx(text)) } catch { /* no toast surface */ }
+      try { await $.ui.notify(gx(text), { title: 'zcrew' }) } catch { /* notifications off */ }
     }
     ctx.lastBackoff = ctx.cap.backoff
   } catch {
@@ -403,6 +431,7 @@ async function tick($: EngineInterface): Promise<void> {
       if (verdict) await patch($, run.runId, { verdict })
     }
     if ((await allRuns($)).some(isActive)) await readCap($)
+    else await readToday($, now)
     await refreshChrome($)
     const list = await allRuns($)
     if (ctx.paneOpenedByUs && list.length > 0 && !bandVisible(list, now)) {
@@ -466,11 +495,13 @@ export const register: Register = (on, options) => {
   ctx.contextWindow = typeof opts.contextWindow === 'number' && opts.contextWindow > 0 ? opts.contextWindow : DEFAULT_CONTEXT_WINDOW
   ctx.python = opts.python?.trim() || 'python'
   ctx.script = opts.zcrewScript?.trim() || ''
+  ctx.glyphOption = opts.glyphs
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     ctx.sessionStartAt = await $.clock.now()
     ctx.cwd = e.cwd ? String(e.cwd) : undefined
+    ctx.glyphs = glyphModeOf(ctx.glyphOption, (await $.env.get('OS')) === 'Windows_NT')
     await loadBox($, e.cwd)
     await $.command.register({ name: 'zcrew', description: 'Show the ZCode worker runs zcrew is watching' })
     $.clock.every(TICK_MS, () => void tick($))
@@ -539,7 +570,7 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         {rows.map((segs, i) => (
           <Box key={`l${i}`} flexDirection="row">
-            {segs.filter(seg => seg.text.length > 0).map((seg, j) => (
+            {glyphSegs(segs, ctx.glyphs).filter(seg => seg.text.length > 0).map((seg, j) => (
               <Text key={`s${j}`} color={seg.color} bold={i === 0 || seg.bold} dimColor={seg.dim} wrap="truncate-end">{seg.text}</Text>
             ))}
             {i === 0 && !ctx.isFullscreen
@@ -561,15 +592,16 @@ export const register: Register = (on, options) => {
     const padLabel = (label: string) => label + ' '.repeat(Math.max(1, LABEL_W - widthOf(label)))
     const segRow = (segs: Seg[], key: string) => (
       <Box key={key} flexDirection="row">
-        {segs.map((seg, j) => <Text key={`s${j}`} color={seg.color} bold={seg.bold} dimColor={seg.dim} wrap="truncate-end">{seg.text}</Text>)}
+        {glyphSegs(segs, ctx.glyphs).map((seg, j) => <Text key={`s${j}`} color={seg.color} bold={seg.bold} dimColor={seg.dim} wrap="truncate-end">{seg.text}</Text>)}
       </Box>
     )
     const titles: Record<PaneGroupKey, string> = {
       active: w.paneWorking, attention: w.paneAttention, review: w.paneReview, done: w.paneDone,
     }
-    const capList = ctx.cap ? capSegs(ctx.cap, ctx.lang).filter(seg => seg.text.length > 0) : []
+    const capList = ctx.cap ? glyphSegs(capSegs(ctx.cap, ctx.lang), ctx.glyphs).filter(seg => seg.text.length > 0) : []
     const head = 'ZCREW // HUD'
-    const headPad = capList.length > 0 ? Math.max(1, paneW - widthOf(head) - widthOf(`${w.workers} `) - widthOf(capList.map(seg => seg.text).join(''))) : 0
+    // one column to spare: a row wider than the pane makes every Text in it wrap on its own (the cap fell apart vertically)
+    const headPad = capList.length > 0 ? Math.max(1, paneW - 1 - widthOf(head) - widthOf(`${w.workers} `) - widthOf(capList.map(seg => seg.text).join(''))) : 0
     const workMs = list.reduce((sum, r) => sum + ((r.endedAt ?? now) - (r.runningSince ?? r.startedAt)), 0)
     // [คำสั่ง] / [orders]: the contract viewer for this run
     const ordersButton = (run: RunView) => (
@@ -578,29 +610,35 @@ export const register: Register = (on, options) => {
     const dodRow = (run: RunView) => run.gate?.dod ? (
       <Box key={`d${run.runId}`} flexDirection="row">
         <Text color="subtle">{'  '}{padLabel('DoD')}</Text>
-        {dodMarks(run.gate.dod).map((seg, i) => <Text key={`m${i}`} color={seg.color}>{seg.text}</Text>)}
-        <Text dimColor wrap="truncate-end"> {dodText(run.gate.dod)}{run.gate.verdict === 'INCONCLUSIVE' ? ' · INCONCLUSIVE' : ''}</Text>
+        {glyphSegs(dodMarks(run.gate.dod), ctx.glyphs).map((seg, i) => <Text key={`m${i}`} color={seg.color}>{seg.text}</Text>)}
+        <Text dimColor wrap="truncate-end"> {gx(dodText(run.gate.dod))}{run.gate.verdict === 'INCONCLUSIVE' ? ' · INCONCLUSIVE' : ''}</Text>
       </Box>
     ) : null
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" marginBottom={1}>
-          <Text bold color="claude">{head}</Text>
+          <Text bold color="claude" wrap="truncate-end">{head}</Text>
           {capList.length > 0 ? (
             <>
-              <Text>{' '.repeat(headPad)}</Text>
-              <Text color="subtle">{w.workers} </Text>
-              {capList.map((seg, i) => <Text key={`c${i}`} color={seg.color} bold>{seg.text}</Text>)}
+              <Text wrap="truncate-end">{' '.repeat(headPad)}</Text>
+              <Text color="subtle" wrap="truncate-end">{w.workers} </Text>
+              {capList.map((seg, i) => <Text key={`c${i}`} color={seg.color} bold wrap="truncate-end">{seg.text}</Text>)}
             </>
           ) : null}
         </Box>
         {ctx.showUsage ? (
           <Box flexDirection="column" marginBottom={1}>
-            <Text color="subtle">{rule(w.hudUsage, paneW)}</Text>
+            <Text color="subtle" wrap="truncate-end">{gx(rule(w.hudUsage, paneW - 1))}</Text>
             {hudRows(ctx.usage, ctx.samples, now, ctx.lang, paneW).map((segs, i) => segRow(segs, `h${i}`))}
           </Box>
         ) : null}
-        <Text color="subtle">{rule(w.hudCrew, paneW)}</Text>
+        {!list.some(isActive) ? (
+          <Box flexDirection="column" marginBottom={1}>
+            <Text color="subtle" wrap="truncate-end">{gx(rule(w.hudToday, paneW - 1))}</Text>
+            {idleRows(ctx.today, now, ctx.lang, paneW - 1).map((segs, i) => segRow(segs, `t${i}`))}
+          </Box>
+        ) : null}
+        <Text color="subtle" wrap="truncate-end">{gx(rule(w.hudCrew, paneW - 1))}</Text>
         {list.length === 0 ? <Text dimColor>{w.none}</Text> : null}
         {paneSections(list, now, ctx.boxMs).map((group, gi) => (
           <Box key={group.key} flexDirection="column" marginTop={gi > 0 ? 1 : 0}>
@@ -610,13 +648,13 @@ export const register: Register = (on, options) => {
               const title = `${run.worker === 'codex' ? 'Codex · ' : ''}${run.title}${run.round ? ` · R${run.round + 1}` : ''}`
               if (group.key !== 'active') { // one line: icon + title left, state right, then DoD and [orders]
                 const state = detailOf(run, now, ctx.boxMs, ctx.lang)
-                const left = fitText(`${iconOf(run, now, ctx.boxMs)} ${title}`, Math.max(8, paneW - widthOf(state) - 2))
+                const left = gx(fitText(`${iconOf(run, now, ctx.boxMs)} ${title}`, Math.max(8, paneW - widthOf(state) - 2)))
                 return (
                   <Box key={run.runId} flexDirection="column">
                     <Box flexDirection="row">
                       <Text bold color={stageColor(stage)} wrap="truncate-end">{left}</Text>
                       <Text>{' '.repeat(Math.max(1, paneW - widthOf(left) - widthOf(state)))}</Text>
-                      <Text dimColor wrap="truncate-end">{state}</Text>
+                      <Text dimColor wrap="truncate-end">{gx(state)}</Text>
                     </Box>
                     {dodRow(run)}
                     <Box flexDirection="row">{ordersButton(run)}</Box>
@@ -631,34 +669,34 @@ export const register: Register = (on, options) => {
               const command = live?.command
               return (
                 <Box key={run.runId} flexDirection="column" marginBottom={1}>
-                  <Text bold wrap="truncate-end" color={stageColor(stage)}>{iconOf(run, now, ctx.boxMs)} {title}</Text>
+                  <Text bold wrap="truncate-end" color={stageColor(stage)}>{gx(`${iconOf(run, now, ctx.boxMs)} ${title}`)}</Text>
                   {stage === 'running' || stage === 'near' ? (
-                    <Text color={levelOf(fill * 100)}>{'  '}{bar(fill, barW)} {Math.round(fill * 100)}% · ⏱ {minutes(now - since)}/{minutes(boxMs)} {ctx.lang === 'th' ? w.min : 'min'}</Text>
+                    <Text color={levelOf(fill * 100)} wrap="truncate-end">{gx(`  ${bar(fill, barW)} ${Math.round(fill * 100)}% · ⏱ ${minutes(now - since)}/${minutes(boxMs)} ${ctx.lang === 'th' ? w.min : 'min'}`)}</Text>
                   ) : null}
                   {live?.context !== undefined ? (
-                    <Text color={levelOf(contextPercent(live.context, ctx.contextWindow) ?? 0)} wrap="truncate-end">{'  '}{padLabel(`◧ ${w.paneContext}`)}{contextText(live.context, ctx.contextWindow, ctx.lang)}</Text>
+                    <Text color={levelOf(contextPercent(live.context, ctx.contextWindow) ?? 0)} wrap="truncate-end">{gx(`  ${padLabel(`◧ ${w.paneContext}`)}${contextText(live.context, ctx.contextWindow, ctx.lang)}`)}</Text>
                   ) : null}
                   {live?.editing !== undefined ? (
                     <Box flexDirection="row">
-                      <Text color="subtle">{'  '}{padLabel(`✎ ${w.paneEdit}`)}</Text>
+                      <Text color="subtle">{gx(`  ${padLabel(`✎ ${w.paneEdit}`)}`)}</Text>
                       <Text wrap="truncate-end">{fitPath(live.editing, paneW - LABEL_W - 2)}</Text>
                     </Box>
                   ) : null}
                   {command !== undefined ? (
                     <Box flexDirection="row">
                       <Text color="subtle">{'  '}{padLabel(`$ ${w.paneRun}`)}</Text>
-                      <Text wrap="truncate-end">{fitText(command.text, paneW - LABEL_W - 4)}</Text>
+                      <Text wrap="truncate-end">{gx(fitText(command.text, paneW - LABEL_W - 4))}</Text>
                       {command.state === 'running'
-                        ? <Text color="subtle">…</Text>
+                        ? <Text color="subtle">{gx('…')}</Text>
                         : command.state === 'fail'
-                          ? <Text color="error"> ✗</Text>
-                          : <Text color="success"> ✓</Text>}
+                          ? <Text color="error">{gx(' ✗')}</Text>
+                          : <Text color="success">{gx(' ✓')}</Text>}
                     </Box>
                   ) : null}
                   {live?.lastAt !== undefined ? (
-                    <Text dimColor wrap="truncate-end">{'  '}{padLabel(`◷ ${w.paneLast}`)}{agoText(now - live.lastAt, ctx.lang)}{liveTotals(live, ctx.lang)}</Text>
+                    <Text dimColor wrap="truncate-end">{gx(`  ${padLabel(`◷ ${w.paneLast}`)}${agoText(now - live.lastAt, ctx.lang)}${liveTotals(live, ctx.lang)}`)}</Text>
                   ) : null}
-                  {!hasLiveRow ? <Text dimColor wrap="wrap">{'  '}{detailOf(run, now, ctx.boxMs, ctx.lang)}</Text> : null}
+                  {!hasLiveRow ? <Text dimColor wrap="wrap">{gx(`  ${detailOf(run, now, ctx.boxMs, ctx.lang)}`)}</Text> : null}
                   {dodRow(run)}
                   <Box flexDirection="row">{ordersButton(run)}</Box>
                 </Box>
@@ -695,13 +733,13 @@ export const register: Register = (on, options) => {
         </Box>
         {contractRows(view, pick?.round, paneW, ctx.lang).map((segs, i) => (
           <Box key={`c${i}`} flexDirection="row">
-            {clipRow(segs, paneW).map((seg, j) => <Text key={`s${j}`} color={seg.color} bold={seg.bold} dimColor={seg.dim} wrap="truncate-end">{seg.text}</Text>)}
+            {glyphSegs(clipRow(segs, paneW), ctx.glyphs).map((seg, j) => <Text key={`s${j}`} color={seg.color} bold={seg.bold} dimColor={seg.dim} wrap="truncate-end">{seg.text}</Text>)}
           </Box>
         ))}
         <Box flexDirection="row" marginTop={1}>
           {at > 0 ? <Button plain label={`[${w.prev}] `} onPress={() => { void showRound($, view.rounds[at - 1].round) }} /> : null}
           {at >= 0 && at < view.rounds.length - 1 ? <Button plain label={`[${w.next}] `} onPress={() => { void showRound($, view.rounds[at + 1].round) }} /> : null}
-          {run ? <Button plain label={`[↻] `} onPress={() => { void openContract($, run, state.round) }} /> : null}
+          {run ? <Button plain label={gx('[↻] ')} onPress={() => { void openContract($, run, state.round) }} /> : null}
           <Button plain label={`[${w.close}]`} onPress={() => { void $.ui.close({ id: CONTRACT_PANE }) }} />
         </Box>
       </Box>

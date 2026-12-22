@@ -2,6 +2,17 @@
 
 All notable changes to the Claude Commander × ZCode Executor Kit are recorded here.
 
+## Unreleased
+
+### Added
+
+- **Idle pane.** With no worker running, the zcrew pane shows today's totals for the session folder (done, first pass, failed) and the three newest finished tasks, instead of an empty board. It reads `zcrew stats --days 1 --json` at most every 5 minutes, and again soon after a run ends.
+- **`glyphs` option for the mod** (`auto` | `full` | `safe` | `ascii`). VS Code's terminal font on Windows lacks some HUD symbols and draws them as empty boxes or a wrong sign (◻, ◎ shown as €). `auto`, the default, uses `safe` on Windows: symbols from the WGL4 set Windows terminal fonts carry. `ascii` keeps to plain ASCII.
+
+### Fixed
+
+- **The pane header fell apart vertically** ("ช่าง", the slot squares and "1/5" on separate lines) when it was one column wider than the pane: every text in the row wrapped on its own. The row now keeps a column to spare and truncates instead of wrapping.
+
 ## 0.17.1 — 2026-12-20
 
 Workers can use models released after the ZCode installer, like GLM-5.4.
