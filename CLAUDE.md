@@ -44,7 +44,7 @@ build       (none)
 run         python scripts/zcrew.py dashboard --no-open   → http://127.0.0.1:8765/
 ```
 
-Baseline 2026-12-22: 740 tests, OK, 5 skipped (~60 s); mod model tests 74. CI (`.github/workflows/zcrew-ci.yml`) runs the Python tests on Windows and Ubuntu (Python 3.10 and 3.12) and the mod model tests on every PR.
+Baseline 2026-12-22: 740 tests, OK, 5 skipped (~60 s); mod model tests 79. CI (`.github/workflows/zcrew-ci.yml`) runs the Python tests on Windows and Ubuntu (Python 3.10 and 3.12) and the mod model tests on every PR.
 
 ## Never change without asking the user
 

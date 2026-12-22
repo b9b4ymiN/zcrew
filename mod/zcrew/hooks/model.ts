@@ -37,7 +37,7 @@ const WORDS = {
     paneWorking: 'กำลังทำ', paneAttention: 'ต้องดู', paneReview: 'รอตรวจ', paneDone: 'เสร็จแล้ว',
     paneContext: 'บริบท', paneEdit: 'แก้', paneRun: 'รัน', paneLast: 'ล่าสุด', paneFiles: 'ไฟล์', paneTimes: 'ครั้ง',
     hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'ชน', hudStop: 'ชนลิมิตก่อนรีเซ็ต · หยุดส่งงานใหม่',
-    hudAtReset: 'ถึงรีเซ็ต ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'TODAY', hudNoUsage: 'ยังไม่มีข้อมูล usage',
+    hudAtReset: 'ถึงรีเซ็ต ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'LAST 24H', hudNoUsage: 'ยังไม่มีข้อมูล usage',
     orders: 'คำสั่ง', close: 'ปิด', reviewNow: 'ให้ Claude ตรวจ', dismiss: 'ปิดการ์ด', stale: 'ค้าง', hours: 'ชม.', prev: 'ก่อน', next: 'ถัดไป', correction: 'ข้อความแก้งาน', firstContract: 'คำสั่งแรก',
     notKept: '(ไม่ได้เก็บไว้: run นี้เริ่มก่อน zcrew จะเก็บคำสั่งทุกรอบ)', notGated: 'ยังไม่ได้ gate',
     moreLines: 'บรรทัดเพิ่ม', loading: 'กำลังโหลด contract…', noContract: 'อ่าน contract ไม่ได้',
@@ -61,7 +61,7 @@ const WORDS = {
     paneWorking: 'Working', paneAttention: 'Needs you', paneReview: 'To review', paneDone: 'Done',
     paneContext: 'context', paneEdit: 'edit', paneRun: 'run', paneLast: 'last', paneFiles: 'files', paneTimes: 'runs',
     hudWindow: '5H WINDOW', hudReset: 'RESET', hudBurn: 'BURN', hudHit: 'hits', hudStop: 'hits the limit before reset · stop new work',
-    hudAtReset: 'at reset ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'TODAY', hudNoUsage: 'no usage data yet',
+    hudAtReset: 'at reset ~', hudUsage: 'USAGE', hudCrew: 'CREW', hudToday: 'LAST 24H', hudNoUsage: 'no usage data yet',
     orders: 'orders', close: 'close', reviewNow: 'review now', dismiss: 'dismiss', stale: 'stale', hours: 'h', prev: 'prev', next: 'next', correction: 'correction', firstContract: 'first contract',
     notKept: '(not kept: this run started before zcrew kept every round)', notGated: 'not gated yet',
     moreLines: 'more lines', loading: 'loading the contract…', noContract: 'cannot read the contract',
@@ -277,6 +277,8 @@ export function mergeCodex(current: Record<string, RunView>, feed: unknown, now:
     if (verdict) run.verdict = verdict
     if (prev?.gate) run.gate = prev.gate // re-merges never undo what the gate already found
     if (prev?.woke) run.woke = prev.woke
+    if (prev?.nudges !== undefined) run.nudges = prev.nudges // reminders sent survive every re-merge
+    if (prev?.nudgedAt !== undefined) run.nudgedAt = prev.nudgedAt
     if (prev?.endedAt !== undefined) run.endedAt = prev.endedAt
     else if (CODEX_TERMINAL.has(status)) run.endedAt = when(e.endedAt) ?? now
     const rest = { ...next }
@@ -352,11 +354,11 @@ export function detailOf(run: RunView, now: number, boxMs: number, lang: Lang): 
     if (run.stalled) return `${w.silent} ${minutes(now - (run.lastChangeAt ?? run.startedAt))} ${lang === 'th' ? w.min : 'min'}`
     if (run.status === 'background') return `${w.lingering} ${run.background?.length ?? ''}`.trim()
     if (run.status !== 'completed') return run.failure ? failureLabel(run.failure, lang) : `${w.failed} (${run.status})`
-    return `${w.gateFail}: ${run.gate?.summary ?? ''}`.trim() + waitText(run, now, lang)
+    return `${waitText(run, now, lang)}${w.gateFail}: ${run.gate?.summary ?? ''}`.trim()
   }
   if (stage === 'review') {
-    const waiting = `${w.waitClaude}${waitText(run, now, lang)}`
-    return run.gate ? `${w.gatePass} · ${waiting}` : waiting
+    // the wait goes first: a narrow pane cuts the end of the line
+    return `${waitText(run, now, lang)}${run.gate ? `${w.gatePass} · ` : ''}${w.waitClaude}`
   }
   return stage === 'accepted' ? w.accepted : w.rejected
 }
@@ -1067,7 +1069,7 @@ export function glyphSample(mode: GlyphMode): string {
 
 // --- the idle pane: what is worth a look while no worker runs ---------------------------------
 
-/** Today's worker tasks in the session folder, from `zcrew stats --days 1 --json` (numbers only). */
+/** The last 24 hours of worker tasks in the session folder, from `zcrew stats --days 1 --json` (numbers only). */
 export type TodayView = {
   finished: number; firstPass: number; failed: number; unfinished: number; errors: number
   recent: { title: string; status: string; endedAt: number; corrections: number }[]
@@ -1091,9 +1093,9 @@ export function todayOf(json: unknown): TodayView | undefined {
 /** The idle block: today's totals in one row, then the last three tasks with how they ended. */
 export function idleRows(today: TodayView | undefined, now: number, lang: Lang, width: number): Seg[][] {
   const th = lang === 'th'
-  if (!today) return [[{ text: th ? 'ยังไม่มีสถิติวันนี้' : 'no stats for today yet', dim: true }]]
+  if (!today) return [[{ text: th ? 'ยังไม่มีสถิติ 24 ชม.ล่าสุด' : 'no stats for the last 24 hours yet', dim: true }]]
   if (today.finished === 0 && today.unfinished === 0) {
-    return [[{ text: th ? 'วันนี้ยังไม่มีงานของช่างในโฟลเดอร์นี้' : 'no worker tasks in this folder today', dim: true }]]
+    return [[{ text: th ? 'ไม่มีงานของช่างในโฟลเดอร์นี้ใน 24 ชม.' : 'no worker tasks in this folder in 24 hours', dim: true }]]
   }
   const pct = today.finished ? Math.round(100 * today.firstPass / today.finished) : 0
   const rows: Seg[][] = [[
@@ -1134,24 +1136,25 @@ export function isStaleReview(run: RunView, now: number, boxMs: number): boolean
   return waitsForVerdict(run, now, boxMs) && now - (run.endedAt ?? now) >= REVIEW_STALE_MS
 }
 
-/** ` 23 นาที` while a run waits for its verdict, ` · ค้าง 2 ชม.` once stale; empty otherwise. */
+/** `23 นาที · ` while a run waits for its verdict, `ค้าง 2 ชม. · ` once stale; empty otherwise. */
 export function waitText(run: RunView, now: number, lang: Lang): string {
   if (run.verdict || run.endedAt === undefined || run.woke !== true || run.status !== 'completed') return ''
   const waited = now - run.endedAt
   const w = words(lang)
-  if (waited >= REVIEW_STALE_MS) return ` · ${w.stale} ${Math.floor(waited / 3_600_000)} ${w.hours}`
-  return waited >= 60_000 ? ` ${minutes(waited)} ${lang === 'th' ? 'นาที' : 'min'}` : ''
+  if (waited >= REVIEW_STALE_MS) return `${w.stale} ${Math.floor(waited / 3_600_000)} ${w.hours} · `
+  return waited >= 60_000 ? `${minutes(waited)} ${lang === 'th' ? 'นาที' : 'min'} · ` : ''
 }
 
-/** The runs a reminder is due for: still waiting, under REVIEW_NUDGES reminders, the last one long enough ago. */
+/** The runs a reminder is due for: still waiting, not stale, under REVIEW_NUDGES reminders, the last one long enough ago. */
 export function nudgeDue(runs: RunView[], now: number, boxMs: number, everyMs = REVIEW_NUDGE_MS): RunView[] {
   return runs.filter(run => waitsForVerdict(run, now, boxMs)
+    && !isStaleReview(run, now, boxMs) // a stale card is the person's now: no prompt after a resumed session
     && (run.nudges ?? 0) < REVIEW_NUDGES
     && now - (run.nudgedAt ?? run.endedAt ?? now) >= everyMs)
 }
 
 /** The reminder prompt (English: it is for the model): every waiting run, and how to close each. */
-export function nudgeMessage(waiting: RunView[], now: number): string {
+export function nudgeMessage(waiting: RunView[], now: number, others = 0): string {
   const lines = ['[zcrew] These worker runs finished but still wait for your decision; the user sees them as waiting until you record one:']
   for (const run of waiting) {
     const gate = run.worker === 'codex' ? 'zcrew cx gate' : 'zcrew gate'
@@ -1159,6 +1162,7 @@ export function nudgeMessage(waiting: RunView[], now: number): string {
     const state = run.gate ? `gate MECHANICAL ${run.gate.mechanical}${run.gate.dod ? `, ${dodText(run.gate.dod)}` : ''}` : 'gate not run yet'
     lines.push(`- ${run.runId} "${run.title}": waiting ${minutes(now - (run.endedAt ?? now))} min; ${state}. Record it: \`${gate} ${id} --accept "..."\` or \`--reject "..."\`.`)
   }
+  if (others > 0) lines.push(`(${others} more finished run(s) wait too; you were reminded about them already.)`)
   lines.push('If you already reviewed one, record the verdict now. If you are dropping one, call agent-close on it. If one is not yours to decide, tell the user.')
   return lines.join('\n')
 }

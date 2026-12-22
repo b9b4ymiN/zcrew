@@ -94,6 +94,7 @@ const ctx = {
   today: undefined as TodayView | undefined, // the idle pane's totals, from `zcrew stats --days 1 --json`
   todayAt: 0,
   todayReading: false,
+  dismissed: new Set<string>(), // cards taken off the board by [ปิดการ์ด]: never merged back from the Codex feed
 }
 
 // Every string the mod draws or sends to the person goes through here.
@@ -292,7 +293,8 @@ async function nudge($: EngineInterface, now: number): Promise<void> {
   const waiting = list.filter(r => waitsForVerdict(r, now, ctx.boxMs))
   for (const run of due) await patch($, run.runId, { nudges: (run.nudges ?? 0) + 1, nudgedAt: now })
   if (ctx.handsFree) {
-    try { await $.prompt.submit({ text: nudgeMessage(waiting, now) }) } catch { /* another plugin refused the prompt */ }
+    // only the runs that are due, so no run is prompted more than REVIEW_NUDGES times; the rest as a count
+    try { await $.prompt.submit({ text: nudgeMessage(due, now, waiting.length - due.length) }) } catch { /* another plugin refused the prompt */ }
   }
   const text = ctx.lang === 'th' ? `zcrew: ${waiting.length} งานรอ Claude ตัดสิน` : `zcrew: ${waiting.length} run(s) waiting for Claude's decision`
   try { await $.ui.notify(gx(text), { title: 'zcrew' }) } catch { /* notifications off */ }
@@ -306,7 +308,9 @@ async function reviewNow($: EngineInterface, run: RunView): Promise<void> {
 }
 
 // [ปิดการ์ด] on a stale card: off the board only; the gate record and the worker thread stay as they are.
+// A Codex run stays in the `cx status --active` feed until it has a verdict, so the poll skips dismissed ids.
 async function dismiss($: EngineInterface, runId: string): Promise<void> {
+  ctx.dismissed.add(runId)
   await update($, runs, current => {
     if (!current[runId]) return current
     const rest = { ...current }
@@ -391,6 +395,7 @@ async function pollCodex($: EngineInterface, now: number): Promise<void> {
     let ended: string[] = []
     await update($, runs, current => {
       const merged = mergeCodex(current, feed, now)
+      for (const id of ctx.dismissed) if (current[id] === undefined) delete merged[id]
       fresh = Object.keys(merged).filter(id => merged[id].worker === 'codex' && current[id] === undefined)
       ended = Object.keys(merged).filter(id => merged[id].worker === 'codex' && TERMINAL.has(merged[id].status)
         && (current[id] === undefined || !TERMINAL.has(current[id].status)))
@@ -646,7 +651,7 @@ export const register: Register = (on, options) => {
       <Box key={`d${run.runId}`} flexDirection="row">
         <Text color="subtle">{'  '}{padLabel('DoD')}</Text>
         {glyphSegs(dodMarks(run.gate.dod), ctx.glyphs).map((seg, i) => <Text key={`m${i}`} color={seg.color}>{seg.text}</Text>)}
-        <Text dimColor wrap="truncate-end"> {gx(dodText(run.gate.dod))}{run.gate.verdict === 'INCONCLUSIVE' ? ' · INCONCLUSIVE' : ''}</Text>
+        <Text dimColor wrap="truncate-end"> {gx(dodText(run.gate.dod))}{gx(run.gate.verdict === 'INCONCLUSIVE' ? ' · INCONCLUSIVE' : '')}</Text>
       </Box>
     ) : null
     return (
@@ -683,12 +688,12 @@ export const register: Register = (on, options) => {
               const title = `${run.worker === 'codex' ? 'Codex · ' : ''}${run.title}${run.round ? ` · R${run.round + 1}` : ''}`
               if (group.key !== 'active') { // one line: icon + title left, state right, then DoD and [orders]
                 const state = detailOf(run, now, ctx.boxMs, ctx.lang)
-                const left = gx(fitText(`${iconOf(run, now, ctx.boxMs)} ${title}`, Math.max(8, paneW - widthOf(state) - 2)))
+                const left = gx(fitText(`${iconOf(run, now, ctx.boxMs)} ${title}`, Math.max(8, paneW - widthOf(gx(state)) - 2)))
                 return (
                   <Box key={run.runId} flexDirection="column">
                     <Box flexDirection="row">
                       <Text bold color={stageColor(stage)} wrap="truncate-end">{left}</Text>
-                      <Text>{' '.repeat(Math.max(1, paneW - widthOf(left) - widthOf(state)))}</Text>
+                      <Text wrap="truncate-end">{' '.repeat(Math.max(1, paneW - 1 - widthOf(left) - widthOf(gx(state))))}</Text>
                       <Text dimColor wrap="truncate-end">{gx(state)}</Text>
                     </Box>
                     {dodRow(run)}
@@ -722,7 +727,7 @@ export const register: Register = (on, options) => {
                   {live?.editing !== undefined ? (
                     <Box flexDirection="row">
                       <Text color="subtle">{gx(`  ${padLabel(`✎ ${w.paneEdit}`)}`)}</Text>
-                      <Text wrap="truncate-end">{fitPath(live.editing, paneW - LABEL_W - 2)}</Text>
+                      <Text wrap="truncate-end">{gx(fitPath(live.editing, paneW - LABEL_W - 2))}</Text>
                     </Box>
                   ) : null}
                   {command !== undefined ? (
@@ -747,7 +752,7 @@ export const register: Register = (on, options) => {
             })}
           </Box>
         ))}
-        {list.length > 0 ? <Text dimColor>{list.length} {w.tasks} · {w.workers} {minutes(workMs)} {ctx.lang === 'th' ? w.min : 'min'}</Text> : null}
+        {list.length > 0 ? <Text dimColor>{gx(`${list.length} ${w.tasks} · ${w.workers} ${minutes(workMs)} ${ctx.lang === 'th' ? w.min : 'min'}`)}</Text> : null}
       </Box>
     )
   })
@@ -760,7 +765,7 @@ export const register: Register = (on, options) => {
     const w = words(ctx.lang)
     const state = await read($, viewer)
     const paneW = Math.max(24, e.props.bodyColumns || 40)
-    if (state.loading) return <Text dimColor>{w.loading}</Text>
+    if (state.loading) return <Text dimColor>{gx(w.loading)}</Text>
     const view = state.json ? parseContractView(state.json) : undefined
     if (!view) return <Text color="error" wrap="wrap">{w.noContract}{state.error ? `: ${state.error}` : ''}</Text>
     const pick = pickRound(view, state.round)
@@ -769,7 +774,7 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column">
         <Box flexDirection="row">
-          <Text bold color="claude">CONTRACT // {fitText(view.run, Math.max(8, paneW - 40))}</Text>
+          <Text bold color="claude">{gx(`CONTRACT // ${fitText(view.run, Math.max(8, paneW - 40))}`)}</Text>
           {view.rounds.map(r => (
             <Button key={`r${r.round}`} plain label={pick && r.round === pick.round ? ` [R${r.round}]*` : ` [R${r.round}]`} onPress={() => { void showRound($, r.round) }} />
           ))}

@@ -882,9 +882,9 @@ describe('glyphs and the idle pane', () => {
     expect(rows[1]).toContain('R2')
     expect(rows.length).toBe(4)
     for (const row of rows) expect(widthOf(row)).toBeLessThanOrEqual(40)
-    expect(idleRows(undefined, NOW, 'th', 40)[0][0].text).toBe('ยังไม่มีสถิติวันนี้')
+    expect(idleRows(undefined, NOW, 'th', 40)[0][0].text).toBe('ยังไม่มีสถิติ 24 ชม.ล่าสุด')
     expect(idleRows(todayOf(JSON.stringify({ summary: { finished: 0, unfinished: 0 }, tasks: [] })), NOW, 'en', 40)[0][0].text)
-      .toBe('no worker tasks in this folder today')
+      .toBe('no worker tasks in this folder in 24 hours')
   })
 })
 
@@ -907,15 +907,19 @@ describe('runs waiting for the verdict', () => {
     expect(nudgeDue([done({ nudges: 1, nudgedAt: NOW - 60_000 })], NOW, BOX)).toEqual([])
     expect(nudgeDue([done({ nudges: 1, nudgedAt: NOW - REVIEW_NUDGE_MS })], NOW, BOX).length).toBe(1)
     expect(nudgeDue([done({ nudges: REVIEW_NUDGES, nudgedAt: 0 })], NOW, BOX)).toEqual([])
+    // a stale card is the person's: no prompt for it, e.g. right after a resumed session
+    expect(nudgeDue([done({ endedAt: NOW - REVIEW_STALE_MS })], NOW, BOX)).toEqual([])
   })
 
   test('stale after REVIEW_STALE_MS, and the wait shows in the detail', () => {
     expect(isStaleReview(done({}), NOW, BOX)).toBe(false)
     const old = done({ endedAt: NOW - REVIEW_STALE_MS - 60_000 })
     expect(isStaleReview(old, NOW, BOX)).toBe(true)
-    expect(waitText(done({}), NOW, 'th')).toBe(' 20 นาที')
-    expect(waitText(old, NOW, 'en')).toBe(' · stale 2 h')
-    expect(detailOf(done({}), NOW, BOX, 'th')).toBe('ตรวจอัตโนมัติผ่าน · รอ Claude ตัดสิน 20 นาที')
+    expect(waitText(done({}), NOW, 'th')).toBe('20 นาที · ')
+    expect(waitText(old, NOW, 'en')).toBe('stale 2 h · ')
+    // the wait comes first, so a narrow pane cuts the end of the line, not the wait
+    expect(detailOf(done({}), NOW, BOX, 'th')).toBe('20 นาที · ตรวจอัตโนมัติผ่าน · รอ Claude ตัดสิน')
+    expect(detailOf(done({ gate: { mechanical: 'FAIL', summary: 'scope' } }), NOW, BOX, 'en')).toBe('20 min · gate failed: scope')
     expect(detailOf(done({ verdict: 'accept' }), NOW, BOX, 'en')).toBe('accepted')
   })
 
@@ -925,6 +929,16 @@ describe('runs waiting for the verdict', () => {
     expect(text).toContain('`zcrew gate run_1 --accept "..."`')
     expect(text).toContain('`zcrew cx gate run_2 --accept "..."`')
     expect(text).toContain('agent-close')
+    expect(text).not.toContain('more finished run')
+    expect(nudgeMessage([done({})], NOW, 2)).toContain('(2 more finished run(s) wait too; you were reminded about them already.)')
+  })
+
+  test('the Codex poll keeps the reminders already sent', () => {
+    const card = done({ runId: 'cx_1', worker: 'codex', status: 'completed', nudges: 1, nudgedAt: NOW - 60_000 })
+    const merged = mergeCodex({ cx_1: card }, { runs: [{ runId: 'cx_1', status: 'completed', title: 'Hero section' }] }, NOW)
+    expect(merged.cx_1.nudges).toBe(1)
+    expect(merged.cx_1.nudgedAt).toBe(NOW - 60_000)
+    expect(nudgeDue([merged.cx_1], NOW, BOX)).toEqual([])
   })
 })
 
