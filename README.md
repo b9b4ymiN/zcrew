@@ -7,7 +7,7 @@
 You work with one assistant, either Claude Code or OpenAI Codex. It hands implementation to ZCode workers and checks every diff itself. When something fails review, it sends the fix back to the same worker session, and it only reports to you once the work passes.
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows)](#requirements)
-[![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#tech-stack)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](#tech-stack)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-commander-D97757)](https://docs.anthropic.com/en/docs/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-commander-111111?logo=openai)](https://github.com/openai/codex)
 [![ZCode](https://img.shields.io/badge/ZCode-3.14.0%20tested-6E56CF)](#compatibility)
@@ -84,7 +84,7 @@ The commander asks a clarifying question or two, sends a plan for your approval,
 | [ZCode Desktop](https://z.ai) | **3.14.0** (tested) | Signed in with a **Z.ai individual GLM Coding Plan** |
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and/or [Codex](https://github.com/openai/codex) | recent (Codex CLI 0.157 tested) | At least one installed and signed in |
 | OpenAI Codex plugin for Claude Code (`codex@openai-codex`) + Node | recent | Optional: only `zcrew cx` (Codex as a worker) needs them, with the Codex CLI signed in |
-| Python | 3.10+ | Must be on `PATH` as `python`. zcrew uses the standard library only |
+| Python | 3.11+ | Must be on `PATH` as `python`. zcrew uses the standard library only |
 | Git | any recent | Your projects must be git repos, because review relies on `git diff` |
 
 ## How it works
@@ -140,7 +140,7 @@ The commander reviews the result against that same contract. The full behaviour 
 | Compatibility layer | `bridge_compat.py`: a runtime shim that adapts the bridge to ZCode 3.12+ (account-provider snapshot, runtime auth headers, reasoning level) |
 | Executor | ZCode Desktop app-server (Electron/Node, headless), running GLM-5.3 on the Z.ai Coding Plan |
 | Isolation | `git worktree` per parallel worker, with cross-process resource leases in the bridge |
-| Tooling | PowerShell installer (5.1/7 compatible), Python 3.10+ standard-library CLI (`zcrew`), `unittest` (294 tests) |
+| Tooling | PowerShell installer (5.1/7 compatible), Python 3.11+ standard-library CLI (`zcrew`), `unittest` (294 tests) |
 
 ## Usage
 

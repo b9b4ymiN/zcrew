@@ -78,12 +78,12 @@ function Install-Zcrew {
     }
     $python = Get-Command python -ErrorAction SilentlyContinue
     if (-not $python) {
-        $missing.Add('python 3.10+: install from https://www.python.org/downloads/ and tick "Add python.exe to PATH" (or: winget install Python.Python.3.12)')
+        $missing.Add('python 3.11+: install from https://www.python.org/downloads/ and tick "Add python.exe to PATH" (or: winget install Python.Python.3.12)')
     } else {
         $previous = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $pyVersion = & $python.Source -c "import sys; print('%d.%d' % sys.version_info[:2]); sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
+            $pyVersion = & $python.Source -c "import sys; print('%d.%d' % sys.version_info[:2]); sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
             $pyExit = $LASTEXITCODE
         } catch {
             $pyVersion = $null
@@ -91,9 +91,9 @@ function Install-Zcrew {
         } finally { $ErrorActionPreference = $previous }
         if ($pyExit -ne 0) {
             if ($pyVersion) {
-                $missing.Add("python 3.10+: found python $pyVersion at $($python.Source); install 3.10 or newer from https://www.python.org/downloads/")
+                $missing.Add("python 3.11+: found python $pyVersion at $($python.Source); install 3.11 or newer from https://www.python.org/downloads/")
             } else {
-                $missing.Add("python 3.10+: '$($python.Source)' does not run (the Microsoft Store alias?). Install from https://www.python.org/downloads/ with ""Add python.exe to PATH"", or turn off the python App execution alias in Windows Settings")
+                $missing.Add("python 3.11+: '$($python.Source)' does not run (the Microsoft Store alias?). Install from https://www.python.org/downloads/ with ""Add python.exe to PATH"", or turn off the python App execution alias in Windows Settings")
             }
         } else {
             Write-Host "  python $pyVersion"

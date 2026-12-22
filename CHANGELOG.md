@@ -6,10 +6,14 @@ All notable changes to the Claude Commander × ZCode Executor Kit are recorded h
 
 ### Added
 
-- **CI.** `zcrew-ci` runs the Python tests on Windows and Ubuntu (Python 3.10 and 3.12) and the mod's model tests (bun) on every pull request and push to main. `mod/zcrew/tests/zcrew-model-test.sh` runs the model tests outside Claude Code.
+- **CI.** `zcrew-ci` runs the Python tests on Windows and Ubuntu (Python 3.11 and 3.12) and the mod's model tests (bun) on every pull request and push to main. `mod/zcrew/tests/zcrew-model-test.sh` runs the model tests outside Claude Code.
 - **Pull request template** with the definition of done, and release steps in CLAUDE.md.
 - **Idle pane.** With no worker running, the zcrew pane shows the last 24 hours for the session folder (done, first pass, failed) and the three newest finished tasks, instead of an empty board. It reads `zcrew stats --days 1 --json` at most every 5 minutes, and again soon after a run ends.
 - **`glyphs` option for the mod** (`auto` | `full` | `safe` | `ascii`). VS Code's terminal font on Windows lacks some HUD symbols and draws them as empty boxes or a wrong sign (◻, ◎ shown as €). `auto`, the default, uses `safe` on Windows: symbols from the WGL4 set Windows terminal fonts carry. `ascii` keeps to plain ASCII.
+
+### Changed
+
+- **Python 3.11 or newer is required** (was 3.10). The installer's Codex step (`codex_config.py apply`, which sets the MCP timeouts in `~/.codex/config.toml`) reads TOML with `tomllib`, which exists only from Python 3.11, so on 3.10 it failed to import; `get.ps1`, the installer and the docs now say 3.11.
 
 ### Fixed
 

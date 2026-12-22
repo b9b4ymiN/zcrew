@@ -25,7 +25,7 @@ zcrew turns Claude Code or Codex into a commander that plans, delegates to ZCode
 
 ## Stack and conventions
 
-- Language/runtime: Python 3.10+ (dev machine 3.12), **standard library only**; PowerShell 5.1/7 for installers; vanilla HTML/CSS/JS (ES5-style, no build step) for the dashboard.
+- Language/runtime: Python 3.11+ (`tomllib`; dev machine 3.12), **standard library only**; PowerShell 5.1/7 for installers; vanilla HTML/CSS/JS (ES5-style, no build step) for the dashboard.
 - Package manager: none — no third-party dependencies at runtime or in tests.
 - Style: `from __future__ import annotations`, full type hints, dataclasses for records, small pure functions, comments only for non-obvious "why". Tests use `unittest` with fixtures built in temp dirs (see `tests/test_zcode_activity.py` `Fixture`). Conventional Commits.
 
@@ -44,7 +44,7 @@ build       (none)
 run         python scripts/zcrew.py dashboard --no-open   → http://127.0.0.1:8765/
 ```
 
-Baseline 2026-12-22: 740 tests, OK, 5 skipped (~60 s); mod model tests 79. CI (`.github/workflows/zcrew-ci.yml`) runs the Python tests on Windows and Ubuntu (Python 3.10 and 3.12) and the mod model tests on every PR.
+Baseline 2026-12-22: 740 tests, OK, 5 skipped (~60 s); mod model tests 79. CI (`.github/workflows/zcrew-ci.yml`) runs the Python tests on Windows and Ubuntu (Python 3.11 and 3.12) and the mod model tests on every PR.
 
 ## Never change without asking the user
 
