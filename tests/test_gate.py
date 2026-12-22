@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -828,7 +829,39 @@ class ReuseGateResultTests(RepoFixture):
         self.git("config", "core.autocrlf", "true")
         test_file = self.repo / "src/hero/Hero.test.ts"
         text = test_file.read_bytes().replace(b"\r\n", b"\n")
-        self.assertFalse(self.same_code(lambda: test_file.write_bytes(text.replace(b"\n", b"\r\n") + b"")))
+        self.assertFalse(self.same_code(lambda: test_file.write_bytes(text if b"\r\n" in test_file.read_bytes() else text.replace(b"\n", b"\r\n"))))
+
+    def test_a_link_pointing_elsewhere_is_seen(self) -> None:
+        for name in ("a", "b"):
+            self.write(f"{name}/run.txt", "same\n")
+        link = self.repo / "entry"
+        try:
+            link.symlink_to(Path("a") / "run.txt")
+        except OSError:
+            self.skipTest("symlinks need a privilege on this machine")
+
+        def retarget() -> None:
+            link.unlink()
+            link.symlink_to(Path("b") / "run.txt")
+
+        self.assertFalse(self.same_code(retarget))
+
+    def test_code_changed_during_verify_is_said(self) -> None:
+        real = gate.build_report
+
+        def edit_meanwhile(*args: object, **kw: object) -> dict:
+            report = real(*args, **kw)
+            self.write("src/hero/Hero.ts", "export const hero = 9\n")
+            return report
+
+        gate.build_report = edit_meanwhile
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.call(no_verify=False)
+        finally:
+            gate.build_report = real
+        self.assertIn("changed while VERIFY ran", err.getvalue())
+        self.assertNotIn("code", self.saved()["lastGate"])
 
     def test_what_cannot_be_read_whole_is_never_reused(self) -> None:
         nested = self.repo / "vendor"
@@ -858,7 +891,12 @@ class ReuseGateResultTests(RepoFixture):
     def test_an_earlier_run_id_does_not_settle_the_correction(self) -> None:
         compat.update_record(compat.state_dir(self.env) / "run_1.json",
                              lambda d: d.update(rounds=2, runIds=["run_1", "run_9"]))
+        compat.update_record(compat.state_dir(self.env) / "run_1.json",
+                             lambda d: d.update(runIds=["run_1", "run_9"]))
         self.assertEqual(self.call(accept="ok")[0], 2)
+        compat.update_record(compat.state_dir(self.env) / "run_1.json",
+                             lambda d: d.update(runIds=["run_1abc", "run_9"]))
+        self.assertEqual(self.call(ident="run_1a", accept="ok")[0], 2)  # a short id of the earlier run
         self.assertEqual(self.saved()["verdicts"], [])
         self.assertEqual(self.call(ident="run_9", accept="ok")[0], 0)
         self.assertEqual(self.saved()["verdicts"][0]["round"], 1)

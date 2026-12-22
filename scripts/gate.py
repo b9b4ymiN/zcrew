@@ -315,10 +315,11 @@ def changed_files(cwd: str, base: str, dirty: list[str], run: Runner = subproces
 def code_fingerprint(data: Mapping[str, Any], cwd: str, base: str | None,
                      run: Runner = subprocess.run) -> str | None:
     """A hash of everything a gate result depends on: the contract, the round, HEAD, the
-    index, the uncommitted diff, size and time of every tracked file and the content of new
-    ones. None when something cannot be read whole (a submodule, a nested checkout, a link to
+    index, the uncommitted diff, size, time, mode and link target of every file, and the content
+    of new ones (reading all of a big repository takes longer than many a VERIFY). None when something cannot be read whole (a submodule, a nested checkout, a link to
     a folder); then no result is reused. A needless None or change only costs a VERIFY run,
-    so doubt goes that way. Files git ignores are the one thing not covered."""
+    so doubt goes that way. Not covered: files git ignores, and an edit git's diff hides that
+    also keeps size and time."""
     digest = hashlib.sha256()
     root = Path(cwd)
     try:
@@ -332,20 +333,24 @@ def code_fingerprint(data: Mapping[str, Any], cwd: str, base: str | None,
             if done.returncode != 0:
                 return None
             digest.update(done.stdout)
-        # git's diff hides assume-unchanged files, line-ending changes and what a link points to
-        for rel in filter(None, _ls_files(cwd)):
+        # git's diff hides assume-unchanged files, line-ending changes and what a link leads to
+        new = set(_ls_files(cwd, "--others", "--exclude-standard"))
+        for rel in filter(None, sorted({*_ls_files(cwd), *new})):
             path = root / rel
+            target = os.readlink(path) if path.is_symlink() else ""
+            digest.update(f"\0{rel}\0{target}\0".encode("utf-8", "surrogateescape"))
             try:
                 info = path.stat()
             except FileNotFoundError:
-                digest.update(f"\0{rel}\0gone".encode("utf-8", "surrogateescape"))
+                digest.update(b"gone")
                 continue
             if not stat.S_ISREG(info.st_mode):
                 return None
-            digest.update(f"\0{rel}\0{info.st_size} {info.st_mtime_ns} {info.st_mode}".encode("utf-8", "surrogateescape"))
-        for rel in filter(None, _ls_files(cwd, "--others", "--exclude-standard")):
-            digest.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
-            with open(root / rel, "rb") as handle:  # a nested checkout is a folder here: OSError
+            if rel not in new:
+                digest.update(f"{info.st_size} {info.st_mtime_ns} {info.st_mode}".encode())
+                continue
+            digest.update(f"{info.st_size} {info.st_mode}\0".encode())
+            with open(path, "rb") as handle:
                 while chunk := handle.read(1 << 20):
                     digest.update(chunk)
     except (GateError, OSError, subprocess.SubprocessError, TypeError, ValueError):
@@ -940,11 +945,13 @@ def record_verdict(path: Path, rnd: int, verdict: str, note: str, mechanical: st
 
 
 def refuse_earlier_run(data: Mapping[str, Any], ident: str | None) -> None:
-    """Every round shares one record, so deciding on run 1 by its id would settle the correction.
-    A Codex base id is a prefix of its rounds' ids and keeps meaning the latest one."""
+    """Every round shares one record, so deciding on run 1 by its id (or a short form of it)
+    would settle the correction. A Codex base id is a prefix of its rounds' ids and keeps
+    meaning the latest one."""
     ids = [str(r) for r in data.get("runIds") or []]
-    if ident in ids[:-1] and not ids[-1].startswith(str(ident)):
-        raise GateError(f"{ident} is round {ids.index(str(ident)) + 1} of a thread now at round {len(ids)}; "
+    earlier = [n for n, r in enumerate(ids[:-1], 1) if ident and r.startswith(ident)]
+    if earlier and not ids[-1].startswith(str(ident)):
+        raise GateError(f"{ident} is round {earlier[0]} of a thread now at round {len(ids)}; "
                         f"to decide on the latest round use {ids[-1]}")
 
 
@@ -974,8 +981,11 @@ def run(args: Any, *, env: Mapping[str, str] | None = None, out: Any = None, run
         )
         # results of this very code are not replaced by a look that ran nothing
         if not args.self_check and reuse is None and not (known and args.no_verify):
-            unchanged = not args.no_verify and code is not None \
-                and code_fingerprint(data, work_dir, base, runner) == code
+            after = code_fingerprint(data, work_dir, base, runner) if code and not args.no_verify else None
+            unchanged = after is not None and after == code
+            if after is not None and not unchanged:
+                sys.stderr.write("zcrew: files changed while VERIFY ran (by VERIFY itself, or by someone else): "
+                                 "check that these results are for the code you mean\n")
             store_last_gate(path, report, code if unchanged else None)
         report.pop("verify_checks", None)  # kept in the record only; "checks" already lists them
         if deciding:

@@ -1169,33 +1169,39 @@ def find_record(env: Mapping[str, str], *, thread_id: str | None = None,
 
 # Several processes write one record: the bridge, the mod's gate, the commander's
 # gate, zcrew cx / ag. A write holds the lock for milliseconds, never during a VERIFY.
+# It is an OS file lock, so it goes away with a writer that dies and is never taken over.
 RECORD_LOCK_WAIT_SECONDS = 5.0
-RECORD_LOCK_STALE_SECONDS = 15.0
 _RECORD_POLL_SECONDS = 0.01
+
+
+def _try_lock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
 
 
 @contextlib.contextmanager
 def record_lock(path: Path) -> Iterator[None]:
-    """Hold ``<record>.lock``; OSError when another writer keeps it too long."""
+    """Hold the lock of the record folder; OSError when another writer keeps it too long.
+    The empty ``records.lock`` stays: deleting it would let two writers lock two files."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock = path.with_suffix(".lock")
-    deadline = time.monotonic() + RECORD_LOCK_WAIT_SECONDS
-    while True:
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
-        except (FileExistsError, PermissionError) as exc:  # PermissionError: Windows, while it is being deleted
-            with contextlib.suppress(OSError):
-                if time.time() - lock.stat().st_mtime > RECORD_LOCK_STALE_SECONDS:
-                    lock.unlink()  # its writer died
-            if time.monotonic() >= deadline:
-                raise OSError("the gate record %s is locked by another writer" % path.name) from exc
-            time.sleep(_RECORD_POLL_SECONDS)
+    fd = os.open(path.parent / "records.lock", os.O_CREAT | os.O_RDWR)
     try:
+        deadline = time.monotonic() + RECORD_LOCK_WAIT_SECONDS
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise OSError("the gate record %s is locked by another writer" % path.name)
+            time.sleep(_RECORD_POLL_SECONDS)
         yield
     finally:
-        with contextlib.suppress(OSError):
-            lock.unlink()
+        os.close(fd)  # releases the lock
 
 
 def _retry_busy(action: Callable[[], Any]) -> Any:

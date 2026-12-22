@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1329,7 +1330,7 @@ class RecordWriteTests(unittest.TestCase):
             t.join()
         self.assertEqual(errors, [])
         self.assertEqual(len(set(self.read()["verdicts"])), 90)
-        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["run_1.json"])
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
 
     def test_a_worker_adapter_never_undoes_a_verdict(self) -> None:
         old = self.read()  # what zcrew cx / ag loaded before the verdict came
@@ -1344,13 +1345,29 @@ class RecordWriteTests(unittest.TestCase):
         self.assertIsNone(compat.update_record(self.path, lambda d: d.update(x=1) or False))
         self.assertNotIn("x", self.read())
 
-    def test_a_dead_writers_lock_is_taken_over(self) -> None:
-        lock = self.path.with_suffix(".lock")
-        lock.write_text("")
-        old = time.time() - 60
-        os.utime(lock, (old, old))
+    def test_a_killed_writer_leaves_no_lock_behind(self) -> None:
+        code = ("import importlib.util, os, sys\nfrom pathlib import Path\n"
+                "s = importlib.util.spec_from_file_location('c', sys.argv[1]); c = importlib.util.module_from_spec(s)\n"
+                "sys.modules['c'] = c; s.loader.exec_module(c)\n"
+                "with c.record_lock(Path(sys.argv[2])):\n    os._exit(7)\n")
+        done = subprocess.run([sys.executable, "-c", code, str(SCRIPTS / "bridge_compat.py"), str(self.path)], timeout=30)
+        self.assertEqual(done.returncode, 7)
+        start = time.monotonic()
         compat.update_record(self.path, lambda d: d.update(x=1))
         self.assertEqual(self.read()["x"], 1)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_a_held_lock_is_never_taken_however_old(self) -> None:
+        wait, compat.RECORD_LOCK_WAIT_SECONDS = compat.RECORD_LOCK_WAIT_SECONDS, 0.1
+        try:
+            with compat.record_lock(self.path):
+                for lock in self.path.parent.glob("*.lock"):
+                    os.utime(lock, (1, 1))
+                with self.assertRaises(OSError):
+                    compat.update_record(self.path, lambda d: d.update(x=1))
+        finally:
+            compat.RECORD_LOCK_WAIT_SECONDS = wait
+        self.assertNotIn("x", self.read())
 
 
 class PatchRunHooksTests(RunHookFixture):

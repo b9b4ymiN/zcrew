@@ -6,7 +6,7 @@ All notable changes to the Claude Commander × ZCode Executor Kit are recorded h
 
 ### Changed
 
-- **`zcrew gate RUN --accept` no longer runs the same VERIFY twice.** When the code, the contract and the round are the same as in the last gate (at most 24 hours ago), the decision takes its results over and says so. Changed code is checked again; a failed result is tried again unless you override or reject; a plain `zcrew gate RUN` always runs everything. Files git ignores do not count as a change; with submodules or nested checkouts nothing is reused.
+- **`zcrew gate RUN --accept` no longer runs the same VERIFY twice.** When the code, the contract and the round are the same as in the last gate (at most 24 hours ago), the decision takes its results over and says so. Changed code is checked again; a failed result is tried again unless you override or reject; a plain `zcrew gate RUN` always runs everything. Files git ignores do not count as a change; with submodules or nested checkouts nothing is reused. When files change while VERIFY runs, the gate says so and keeps nothing for reuse.
 - **`agent-close` on a run nobody decided is recorded as `closed`** in the gate record: closed, not accepted. A later `--accept` still counts.
 
 ### Fixed
