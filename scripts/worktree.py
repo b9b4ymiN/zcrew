@@ -43,6 +43,9 @@ SLOTS = 3
 TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$")
 # a cx/ag run that never recorded its end stops counting as running after this
 OPEN_RUN_MAX_MS = 24 * 60 * 60 * 1000
+# a bridge that has not reported for this long is dead, and so are its leases
+DEAD_BRIDGE_MS = 30 * 60 * 1000
+GIT_TIMEOUT_S = 15 * 60  # a hook or filter that hangs must not hold the slots for ever
 
 # a run without a verdict keeps its folder this long
 UNDECIDED_MAX_MS = 7 * 24 * 60 * 60 * 1000
@@ -90,7 +93,9 @@ def git(cwd: str | Path, *args: str, ok: tuple[int, ...] = (0,)) -> subprocess.C
     try:
         done = subprocess.run(
             ["git", "-C", str(cwd), *args], capture_output=True, encoding="utf-8", errors="surrogateescape",
-            env={**env, "GIT_OPTIONAL_LOCKS": "0"}, check=False)
+            env={**env, "GIT_OPTIONAL_LOCKS": "0"}, check=False, timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise WorktreeError(f"git {args[0]} took longer than {GIT_TIMEOUT_S // 60} min and was stopped") from exc
     except OSError as exc:
         raise WorktreeError(f"git could not run: {exc}") from exc
     if done.returncode not in ok:
@@ -186,7 +191,7 @@ def holds_repository(path: Path, depth: int = 2) -> bool:
     """A git repository of its own near the top of an ignored folder: somebody's work, not output."""
     if is_link(path) or not path.is_dir():
         return False
-    if (path / ".git").exists():
+    if (path / ".git").exists() or ((path / "HEAD").is_file() and (path / "objects").is_dir() and (path / "refs").is_dir()):
         return True
     return depth > 0 and any(holds_repository(child, depth - 1) for child in path.iterdir())
 
@@ -209,8 +214,12 @@ def running(env: Mapping[str, str], path: Path, now_ms: int) -> str | None:
         try:
             conn = activity.connect(lease_db)
             try:
-                keys = [str(row[0]).replace("\\", "/").lower() for row in
-                        conn.execute("SELECT DISTINCT resource_key FROM resource_lease")]
+                owners = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'bridge_owner'").fetchone()
+                query = "SELECT DISTINCT resource_key FROM resource_lease"
+                if owners:
+                    query += f""" WHERE owner_id NOT IN
+                        (SELECT owner_id FROM bridge_owner WHERE heartbeat_ms < {now_ms - DEAD_BRIDGE_MS:d})"""
+                keys = [str(row[0]).replace("\\", "/").lower() for row in conn.execute(query)]
             finally:
                 conn.close()
         except (activity.ActivityError, sqlite3.Error):
@@ -238,7 +247,8 @@ def running(env: Mapping[str, str], path: Path, now_ms: int) -> str | None:
         meta = data.get("codex") or data.get("antigravity")
         if not isinstance(meta, dict):
             continue
-        ended = meta.get("endedAt") is not None or meta.get("lastExit") is not None \
+        # a background correction still carries the exit code of the round before
+        ended = meta.get("endedAt") is not None or (meta.get("lastExit") is not None and not meta.get("background")) \
             or meta.get("status") in ("completed", "failed", "blocked", "cancelled")
         if not ended and now_ms - int(started) < OPEN_RUN_MAX_MS:
             return f"run {(data.get('runIds') or ['?'])[-1]} has not ended"

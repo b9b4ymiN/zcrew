@@ -174,6 +174,10 @@ class CleanTests(WorktreeCase):
         record = {"runIds": ["codex_1"], "cwd": str(path), "startedAt": now, "worker": "codex", "codex": {"endedAt": None}}
         self.write(gate, json.dumps(record))
         self.assert_kept(path, "codex_1 has not ended")
+        # a background correction keeps the first round's exit code
+        record["codex"].update(background=True, jobId="job_2", lastExit=0)
+        self.write(gate, json.dumps(record))
+        self.assert_kept(path, "codex_1 has not ended")
         record["codex"]["endedAt"] = now
         self.write(gate, json.dumps(record))
         db = Fixture(self.root)
@@ -191,8 +195,19 @@ class CleanTests(WorktreeCase):
         conn.execute("CREATE TABLE resource_lease (resource_key TEXT)")
         conn.execute("INSERT INTO resource_lease VALUES (?)", (f"path:{path}",))
         conn.commit()
-        conn.close()
         self.assert_kept(path, "a worker holds it")
+        # the bridge that held it died without giving it back
+        now = int(time.time() * 1000)
+        conn.executescript("DROP TABLE resource_lease; CREATE TABLE resource_lease (owner_id TEXT, resource_key TEXT);"
+                           "CREATE TABLE bridge_owner (owner_id TEXT, heartbeat_ms INTEGER);")
+        conn.execute("INSERT INTO resource_lease VALUES ('o1', ?)", (f"path:{path}",))
+        conn.execute("INSERT INTO bridge_owner VALUES ('o1', ?)", (now,))
+        conn.commit()
+        self.assert_kept(path, "a worker holds it")
+        conn.execute("UPDATE bridge_owner SET heartbeat_ms = ?", (now - 60 * 60 * 1000,))
+        conn.commit()
+        conn.close()
+        self.assertTrue(self.row("app-zc-1")["can_clean"])
 
     def test_an_unreadable_database_keeps_everything(self) -> None:
         path = self.finished()
@@ -244,6 +259,12 @@ class CleanTests(WorktreeCase):
         self.assertIn("1 uncommitted change", out)
         self.assertTrue((path / "late.txt").is_file())
 
+    def test_a_git_command_that_hangs_ends_in_an_error(self) -> None:
+        with mock.patch.object(wt.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
+            code, _, err = self.zc("list")
+        self.assertEqual(code, 2)
+        self.assertIn("took longer than", err)
+
     def test_read_only_build_files_go(self) -> None:
         path = self.finished()
         self.write(path / "target" / "ro.bin", "x")
@@ -260,6 +281,10 @@ class CleanTests(WorktreeCase):
         (path / "bin").rmdir()
         (path / "target" / "lib").mkdir(parents=True)
         self.git(path / "target" / "lib", "init", "-q")
+        self.assert_kept(path, "target/")
+        wt.remove_entry(path / "target")
+        (path / "target").mkdir()
+        self.git(path / "target", "init", "-q", "--bare", "mirror.git")
         self.assert_kept(path, "target/")
 
     def test_commits_only_the_worktree_remembers_are_kept(self) -> None:
