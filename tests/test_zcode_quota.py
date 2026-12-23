@@ -261,6 +261,17 @@ class ParseEnvelopeTest(QuotaTestCase):
         out = zq.parse_quota_envelope({"data": {"level": "Lite", "limits": []}}, NOW)
         self.assertEqual(out, {"level": "Lite", "windows": [], "tools": None})
 
+    def test_authentication_codes_are_key_refused(self) -> None:
+        # Z.ai answers a refused key with HTTP 200 and one of these codes
+        for code in (1000, 1001, 1002, 1003, 1004, 1000.0):
+            with self.subTest(code=code), self.assertRaises(zq.QuotaError) as cm:
+                zq.parse_quota_envelope({"code": code, "msg": "bad key", "success": False}, NOW)
+            self.assertEqual(str(cm.exception), "key refused")
+        for code in (999, 1005, "1000", True):
+            with self.subTest(code=code), self.assertRaises(zq.QuotaError) as cm:
+                zq.parse_quota_envelope({"code": code, "msg": "boom"}, NOW)
+            self.assertEqual(str(cm.exception), "unexpected response")
+
 
 class ParseLimitMessageTest(QuotaTestCase):
     def test_real_message_parses_beijing_time(self) -> None:
@@ -387,6 +398,16 @@ class FetchApiTest(QuotaTestCase):
         with self.assertRaises(zq.QuotaError) as cm:
             zq.fetch_api(self.KEY_ENV, opener=FakeOpener(error=error))
         self.assertIsNone(cm.exception.__cause__)  # no chained traceback to print
+
+    def test_refused_key_raises_key_refused_with_none_of_the_api_text(self) -> None:
+        for code in range(1000, 1005):
+            with self.subTest(code=code):
+                trap = {"code": code, "msg": f"key {code} is not valid: {SENTINEL}", "success": False}
+                with self.assertRaises(zq.QuotaError) as cm:
+                    zq.fetch_api(self.KEY_ENV, opener=FakeOpener(envelope_body(trap)))
+                self.assertEqual(str(cm.exception), "key refused")
+                self.assertNotIn(SENTINEL, str(cm.exception))
+                self.assertIsNone(cm.exception.__cause__)
 
 
 class RedirectTest(QuotaTestCase):
@@ -557,6 +578,21 @@ class QuotaEndpointTest(QuotaTestCase):
                 self.assertEqual(data["source"], "estimate")
                 self.assertEqual(data["api"], {"configured": True, "error": expected})
                 self.assertEqual(data["estimate"]["requests_5h"], 0)
+                self.assertNotIn(SENTINEL, json.dumps(data))
+                self.assertNotIn(SENTINEL, err)
+
+    def test_refused_key_is_reported_as_key_refused_without_the_key(self) -> None:
+        self.add_model_usage()
+        for code in (1000, 1004):
+            with self.subTest(code=code):
+                trap = {"code": code, "msg": "key is not valid: " + SENTINEL, "success": False}
+                srv = self.serve({"BIGMODEL_USAGE_API_KEY": SENTINEL},
+                                 opener=FakeOpener(envelope_body(trap)))
+                status, data, err = self.get_quota(srv)
+                self.assertEqual(status, 200)
+                self.assertEqual(data["source"], "estimate")
+                self.assertEqual(data["api"], {"configured": True, "error": "key refused"})
+                self.assertEqual(data["windows"][0]["id"], "5h")  # estimate window stands in
                 self.assertNotIn(SENTINEL, json.dumps(data))
                 self.assertNotIn(SENTINEL, err)
 

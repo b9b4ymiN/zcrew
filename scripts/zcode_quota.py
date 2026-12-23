@@ -11,9 +11,11 @@ Two sources, one JSON contract (served by dashboard.py as /api/quota):
   loopback test servers), and redirects are refused, so the key is never
   forwarded anywhere but the configured URL. Every failure raises QuotaError
   with a short generic message ("HTTP 401", "timeout", "network error",
-  "unexpected response", "unexpected redirect", "insecure quota url"); the key
-  can never appear in one, and exception chaining is suppressed for the same
-  reason.
+  "key refused", "unexpected response", "unexpected redirect",
+  "insecure quota url"); the key can never appear in one, and exception
+  chaining is suppressed for the same reason. Z.ai answers a bad key with
+  HTTP 200 and code 1000-1004 in the body: that is "key refused" (the body's
+  own text is never used).
 - ``local_estimate`` reads the model_usage table of ZCode's own database
   (read-only): tokens and requests of the last 5 h for Coding Plan providers,
   plus the newest "Usage limit reached" rate-limit message. That message's
@@ -46,6 +48,10 @@ API_TIMEOUT_S = 5.0
 
 TOKEN_LIMIT_TYPES = frozenset({"TOKENS_LIMIT", "CREDIT_LIMIT"})
 TOOLS_LIMIT_TYPE = "TIME_LIMIT"
+
+# Body codes Z.ai answers an unaccepted key with (HTTP 200, success false)
+REFUSED_CODES = range(1000, 1005)
+KEY_REFUSED = "key refused"
 
 WINDOW_5H_MS = 5 * 60 * 60 * 1000
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -140,12 +146,15 @@ def parse_quota_envelope(obj: Any, now_ms: int) -> dict[str, Any]:
     """Level/windows/tools pieces from a parsed quota JSON body.
 
     Raises QuotaError("unexpected response") for anything that is not a
-    successful payload (non-dict body, code != 200, success false, no data).
+    successful payload (non-dict body, code != 200, success false, no data),
+    and QuotaError("key refused") for Z.ai's authentication codes 1000-1004.
     """
     if not isinstance(obj, dict):
         raise QuotaError("unexpected response")
     code = obj.get("code")
     if code is not None and code != 200:
+        if _number(code) is not None and code in REFUSED_CODES:
+            raise QuotaError(KEY_REFUSED)
         raise QuotaError("unexpected response")
     if obj.get("success") is False:
         raise QuotaError("unexpected response")
