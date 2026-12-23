@@ -4,6 +4,10 @@ All notable changes to the Claude Commander × ZCode Executor Kit are recorded h
 
 ## Unreleased
 
+## 0.19.0 — 2026-12-23
+
+Cards no longer hang at "รอ Claude ตัดสิน" after the verdict, each worker's remaining quota is visible, and parallel workers reuse three worktrees per project instead of filling the disk. Mod 0.10.0: after `zcrew update`, run `/plugin marketplace update zcrew` and `/plugin update zcrew@zcrew`, then restart Claude Code.
+
 ### Added
 
 - **`zcrew worktree`: parallel workers no longer fill the disk with worktrees.** `add TASK` gives a task one of 3 slots per project and reuses a slot whose last task is merged, build output included. `list` shows every worktree's size and why it must be kept. `clean` lists what can go and deletes only with `--yes`: never uncommitted, hidden or unmerged work, a worktree whose run is not finished, has no verdict yet or was sent back (7 days, or until a later run there is accepted), or ignored files that are not build output (`--drop-ignored` for those). Branches are kept. With `gateMode: off` there are no run records, so a run that waits for review is not seen. The commander policy now uses the slots.
