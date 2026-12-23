@@ -205,6 +205,24 @@ def _inside(path: str | Path, root: str | Path) -> bool:
     return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
 
 
+def _decided_at(data: Mapping[str, Any]) -> int:
+    """When the verdict of the record's last round was given (the entry current_verdict reads);
+    0 when that is not known. A late verdict on an earlier round has its own time."""
+    last = max(0, int(data.get("rounds") or 1) - 1)
+    for entry in reversed(data.get("verdicts") or []):
+        if isinstance(entry, dict) and entry.get("verdict") and entry.get("round", last) == last:
+            return int(entry.get("at") or 0)
+    return 0
+
+
+def _started_at(data: Mapping[str, Any]) -> int:
+    return int(data.get("roundStartedAt") or data.get("startedAt") or 0)
+
+
+def _folder(data: Mapping[str, Any]) -> str:
+    return os.path.normcase(os.path.realpath(str(data["cwd"])))
+
+
 def running(env: Mapping[str, str], path: Path, now_ms: int) -> str | None:
     """Why a worker counts as running in ``path``, or None. Not being able to tell counts."""
     compat, activity, capacity = _load("bridge_compat"), _load("zcode_activity"), _load("capacity")
@@ -234,12 +252,17 @@ def running(env: Mapping[str, str], path: Path, now_ms: int) -> str | None:
             return "cannot tell whether a worker runs in it (ZCode's database is unreadable)"
         if any(s.status == "running" for s in sessions):
             return "a ZCode worker is running in it"
-    for file in compat.record_files(env):
-        data = compat._read_json(file)
-        if data is None or not data.get("cwd") or not _inside(str(data["cwd"]), path):
-            continue
-        started = data.get("roundStartedAt") or data.get("startedAt") or 0
-        if compat.current_verdict(data) == "reject" and now_ms - int(started) < UNDECIDED_MAX_MS:
+    records = [data for data in map(compat._read_json, compat.record_files(env))
+               if data is not None and data.get("cwd") and _inside(str(data["cwd"]), path)]
+    accepted = [(_folder(data), _started_at(data), _decided_at(data)) for data in records
+                if compat.current_verdict(data) == "accept"]
+    for data in records:
+        started = _started_at(data)
+        # a correction may be on the way, unless a run that started later in the same folder
+        # (a worktree can hold tasks in several) was accepted later
+        sent_back = _decided_at(data) or started
+        replaced = any(folder == _folder(data) and begun > started and at > sent_back for folder, begun, at in accepted)
+        if compat.current_verdict(data) == "reject" and not replaced and now_ms - sent_back < UNDECIDED_MAX_MS:
             return f"run {(data.get('runIds') or ['?'])[-1]} was sent back and is not accepted yet"
         if compat.current_verdict(data) is None and now_ms - int(started) < UNDECIDED_MAX_MS:
             run = (data.get("runIds") or ["?"])[-1]
