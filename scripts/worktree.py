@@ -239,6 +239,8 @@ def running(env: Mapping[str, str], path: Path, now_ms: int) -> str | None:
         if data is None or not data.get("cwd") or not _inside(str(data["cwd"]), path):
             continue
         started = data.get("roundStartedAt") or data.get("startedAt") or 0
+        if compat.current_verdict(data) == "reject" and now_ms - int(started) < UNDECIDED_MAX_MS:
+            return f"run {(data.get('runIds') or ['?'])[-1]} was sent back and is not accepted yet"
         if compat.current_verdict(data) is None and now_ms - int(started) < UNDECIDED_MAX_MS:
             run = (data.get("runIds") or ["?"])[-1]
             meta = data.get("codex") or data.get("antigravity") or {}

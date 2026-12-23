@@ -331,7 +331,10 @@ class CleanTests(WorktreeCase):
         self.write(gate, json.dumps(record))
         self.assert_kept(path, "run_1 has no verdict")
         self.assertEqual(self.add("two").name, "app-zc-2")
-        record["verdicts"] = [{"round": 0, "verdict": "accept"}]
+        record["verdicts"] = [{"round": 0, "verdict": "reject"}]  # its correction may be on the way
+        self.write(gate, json.dumps(record))
+        self.assert_kept(path, "run_1 was sent back")
+        record["verdicts"].append({"round": 0, "verdict": "accept"})
         self.write(gate, json.dumps(record))
         self.assertTrue(self.row("app-zc-1")["can_clean"])
 
