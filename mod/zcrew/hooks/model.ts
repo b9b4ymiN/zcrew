@@ -42,6 +42,7 @@ const WORDS = {
     notKept: '(ไม่ได้เก็บไว้: run นี้เริ่มก่อน zcrew จะเก็บคำสั่งทุกรอบ)', notGated: 'ยังไม่ได้ gate',
     moreLines: 'บรรทัดเพิ่ม', loading: 'กำลังโหลด contract…', noContract: 'อ่าน contract ไม่ได้',
     v1: '(contract v1: ไม่ได้ระบุ)',
+    quotaLeft: 'เหลือ', quotaOut: 'หมด', quotaReset: 'รีเซ็ต', quotaUnknown: 'ไม่ทราบ', quotaKeyRefused: 'key ใช้ไม่ได้', quotaNoKey: 'ไม่มี key',
     failures: {
       quota: 'โควต้า GLM หมด', concurrency: 'worker เกินโควต้าพร้อมกัน (1302)', overload: 'z.ai ขัดข้อง',
       network: 'z.ai ขัดข้อง', model_timeout: 'โมเดลไม่ตอบ', app_server_exited: 'ZCode app-server ล่ม',
@@ -66,6 +67,7 @@ const WORDS = {
     notKept: '(not kept: this run started before zcrew kept every round)', notGated: 'not gated yet',
     moreLines: 'more lines', loading: 'loading the contract…', noContract: 'cannot read the contract',
     v1: '(v1 contract: none named)',
+    quotaLeft: 'left', quotaOut: 'out', quotaReset: 'resets', quotaUnknown: 'unknown', quotaKeyRefused: 'key refused', quotaNoKey: 'no key',
     failures: {
       quota: 'GLM quota used up', concurrency: 'too many workers at once (1302)', overload: 'z.ai error',
       network: 'z.ai error', model_timeout: 'model timed out', app_server_exited: 'ZCode app-server died',
@@ -1165,6 +1167,143 @@ export function idleRows(today: TodayView | undefined, now: number, lang: Lang, 
       { text: fitText(t.title || '-', Math.max(8, width - widthOf(tail) - 3)) },
       { text: tail, dim: true },
     ])
+  }
+  return rows
+}
+
+// --- worker quota: what each worker has left, from `zcrew quota --json` --------------------------
+// The command reads the providers (a network call), so the mod asks for it rarely. Per worker it names the
+// window with the least left (`remaining_pct`, `reset_ms`): those are drawn, never `windows`.
+
+export const QUOTA_LOW_PERCENT = 20 // this much left or less reads as a warning
+export const QUOTA_OLD_MS = 60 * 60_000 // a reading this much older than the command's own time gets a `~`
+
+export type QuotaState = 'ok' | 'out' | 'unknown'
+
+/** One worker as `zcrew quota --json` reports it: the window with the least left, when that was read, and the command's note. */
+export type QuotaWorker = {
+  id: string
+  state: QuotaState
+  /** Percent left (`ok` only). */
+  remainingPct?: number
+  /** When the window resets, epoch ms, when the command knows it. */
+  resetsAt?: number
+  /** When the provider was last read, epoch ms, when the command knows it. */
+  readAt?: number
+  /** `no_key`, `key_refused`, `unreachable`, `no_data` or `stale`, when the command says why. */
+  note?: string
+}
+
+/** The `zcrew quota --json` output as the row needs it: the command's own time and its workers, in its order. */
+export type QuotaView = { at: number; workers: QuotaWorker[] }
+
+const QUOTA_STATES = new Set(['ok', 'out', 'unknown'])
+// `null` and a missing field both mean "not known"; anything but a finite number is a malformed shape
+const optionalMs = (value: unknown): number | undefined | 'bad' =>
+  (value === undefined || value === null ? undefined : typeof value === 'number' && Number.isFinite(value) ? value : 'bad')
+
+/**
+ * The `zcrew quota --json` output as a view. Anything but the command's shape is undefined, so a
+ * zcrew that prints something else draws no row rather than a wrong one: no `at`, no list, an
+ * empty list, a worker without an id or with a state this mod does not know, an `ok` without a
+ * percent, a time or a percent that is not a number or null.
+ */
+export function quotaOf(json: unknown): QuotaView | undefined {
+  const data = parseSnapshot(json)
+  const at = data?.at
+  if (!data || typeof at !== 'number' || !Number.isFinite(at) || !Array.isArray(data.workers) || data.workers.length === 0) return undefined
+  const workers: QuotaWorker[] = []
+  for (const entry of data.workers) {
+    const w = parseSnapshot(entry)
+    const state = String(w?.state ?? '')
+    if (!w || typeof w.id !== 'string' || w.id.length === 0 || !QUOTA_STATES.has(state)) return undefined
+    const pct = w.remaining_pct
+    const resetsAt = optionalMs(w.reset_ms)
+    const readAt = optionalMs(w.read_ms)
+    if (resetsAt === 'bad' || readAt === 'bad') return undefined
+    // only `ok` has a percent to draw; `out` and `unknown` carry null, or the number, which is not kept
+    if (pct !== undefined && pct !== null && (typeof pct !== 'number' || !Number.isFinite(pct))) return undefined
+    if (state === 'ok' && typeof pct !== 'number') return undefined
+    const worker: QuotaWorker = { id: w.id, state: state as QuotaState }
+    if (state === 'ok') worker.remainingPct = pct as number
+    if (resetsAt !== undefined) worker.resetsAt = resetsAt
+    if (readAt !== undefined) worker.readAt = readAt
+    if (typeof w.note === 'string' && w.note.length > 0) worker.note = w.note
+    workers.push(worker)
+  }
+  return { at, workers }
+}
+
+const QUOTA_NAME: Record<string, string> = { glm: 'GLM', codex: 'Codex', agy: 'agy' }
+const QUOTA_DAY = { th: ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.'], en: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] } as const
+
+/** When a window resets: `12:15`, with the weekday in front when that is more than a day ahead of the reading. */
+function quotaResetText(reset: number, at: number, lang: Lang): string {
+  return (reset - at > 24 * 60 * 60_000 ? `${QUOTA_DAY[lang][new Date(reset).getDay()]} ` : '') + clockOf(reset)
+}
+
+/**
+ * One worker of the quota row. `ok`: `GLM เหลือ 62%`, rounded down, a warning at QUOTA_LOW_PERCENT
+ * or less, `~` in front of a number read more than QUOTA_OLD_MS before the command's own time.
+ * `out`: `agy หมด รีเซ็ต 12:15` in the error colour, without the reset when it is not known.
+ * `unknown`: `agy ไม่ทราบ` dim; a key that is refused or missing says so instead.
+ */
+export function quotaWorkerSegs(worker: QuotaWorker, at: number, lang: Lang): Seg {
+  const w = words(lang)
+  const name = QUOTA_NAME[worker.id] ?? worker.id
+  if (worker.state === 'ok') {
+    const percent = Math.max(0, Math.min(100, Math.floor(worker.remainingPct ?? 0)))
+    const old = worker.readAt !== undefined && at - worker.readAt > QUOTA_OLD_MS
+    const text = lang === 'th' ? `${name} ${w.quotaLeft} ${old ? '~' : ''}${percent}%` : `${name} ${old ? '~' : ''}${percent}% ${w.quotaLeft}`
+    return { text, ...(percent <= QUOTA_LOW_PERCENT ? { color: 'warning' } : {}) }
+  }
+  if (worker.state === 'out') {
+    const reset = worker.resetsAt === undefined ? '' : lang === 'th' ? ` ${w.quotaReset} ${quotaResetText(worker.resetsAt, at, lang)}` : `, ${w.quotaReset} ${quotaResetText(worker.resetsAt, at, lang)}`
+    return { text: `${name} ${w.quotaOut}${reset}`, color: 'error' }
+  }
+  const text = worker.note === 'key_refused' ? `${name} ${w.quotaKeyRefused}` : worker.note === 'no_key' ? `${name} ${w.quotaNoKey}` : `${name} ${w.quotaUnknown}`
+  return { text, dim: true }
+}
+
+/** The pane's quota row: the workers in the command's order joined by ` · `, then dim the time the command read them. */
+export function quotaSegs(view: QuotaView, lang: Lang): Seg[] {
+  const row: Seg[] = []
+  view.workers.forEach((worker, i) => {
+    if (i > 0) row.push({ text: ' · ', color: 'subtle' })
+    row.push(quotaWorkerSegs(worker, view.at, lang))
+  })
+  row.push({ text: ` (${clockOf(view.at)})`, dim: true })
+  return row
+}
+
+/** quotaSegs in rows of at most `width`: a narrow pane starts a new row between two workers rather than cut one off. */
+export function quotaRows(view: QuotaView, lang: Lang, width: number): Seg[][] {
+  const rows: Seg[][] = [[]]
+  let used = 0
+  let gap: Seg | undefined
+  for (const seg of quotaSegs(view, lang)) {
+    if (seg.text === ' · ') {
+      gap = seg
+      continue
+    }
+    const size = (gap ? widthOf(gap.text) : 0) + widthOf(seg.text)
+    if (used > 0 && used + size > width) {
+      rows.push([])
+      used = 0
+      gap = undefined
+    }
+    let text = used > 0 ? seg.text : seg.text.trimStart()
+    while (used === 0 && widthOf(text) > width) { // one worker alone is too wide: break it at a space
+      let cut = text.lastIndexOf(' ')
+      while (cut > 0 && widthOf(text.slice(0, cut)) > width) cut = text.lastIndexOf(' ', cut - 1)
+      if (cut <= 0) break
+      rows[rows.length - 1].push({ ...seg, text: text.slice(0, cut) })
+      rows.push([])
+      text = text.slice(cut + 1)
+    }
+    rows[rows.length - 1].push(...(gap ? [gap] : []), { ...seg, text })
+    used += (gap ? widthOf(gap.text) : 0) + widthOf(text)
+    gap = undefined
   }
   return rows
 }

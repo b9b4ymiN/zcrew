@@ -1,16 +1,16 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { RunView } from '../types'
-import type { Seg, UsageSample, UsageView } from '../hooks/model'
+import type { QuotaView, Seg, UsageSample, UsageView } from '../hooks/model'
 import {
-  BURN_WINDOW_MS, addSample, bigNumber, burnRate, clockOf, contractRows, countdown, crewStatusText, dodMarks, dodOf, dodText, hudRows, hudStatusText,
+  BURN_WINDOW_MS, QUOTA_LOW_PERCENT, QUOTA_OLD_MS, addSample, bigNumber, burnRate, clockOf, contractRows, countdown, crewStatusText, dodMarks, dodOf, dodText, hudRows, hudStatusText,
   REVIEW_NUDGE_MS, REVIEW_NUDGES, REVIEW_STALE_MS, isStaleReview, nudgeDue, nudgeMessage, waitText, waitsForVerdict,
   glyphModeOf, glyphSample, glyphSegs, glyphText, idleRows, parseContractView, pickRound, ring, runwayOf, todayOf, widthOf,
 } from '../hooks/model'
 import {
   BACKGROUND_GRACE_MS, OBSERVE_ERRORS_TO_FAIL, CONTEXT_WARN_PERCENT, STALL_MS, activityOf, agoText, bandLines, bandRows, bandVisible, boxFromConfig, boxOf, capText,
   chromeText, contextCrossed, contextPercent, contextText, detailOf, failureLabel, fitPath, fitText, gateSummary, iconOf, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, meter,
-  notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, recordIdAtStart, recordIdOf, slots, slotSquares, stageColor, stageOf, statusText, titleOf,
+  notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, quotaOf, quotaRows, quotaSegs, recordIdAtStart, recordIdOf, slots, slotSquares, stageColor, stageOf, statusText, titleOf,
   turnOver, usageText, verdictFor, wakeMessage,
 } from '../hooks/model'
 
@@ -885,6 +885,146 @@ describe('glyphs and the idle pane', () => {
     expect(idleRows(undefined, NOW, 'th', 40)[0][0].text).toBe('ยังไม่มีสถิติ 24 ชม.ล่าสุด')
     expect(idleRows(todayOf(JSON.stringify({ summary: { finished: 0, unfinished: 0 }, tasks: [] })), NOW, 'en', 40)[0][0].text)
       .toBe('no worker tasks in this folder in 24 hours')
+  })
+})
+
+describe('worker quota', () => {
+  // `zcrew quota --json`, as the CLI contract prints it: per worker the window with the least left on top of `windows`
+  const AT = 1_798_000_000_000
+  const SOON = AT + 588_000
+  const WEEK = AT + 3_442_980_000
+  const json = JSON.stringify({
+    at: AT,
+    workers: [
+      { id: 'glm', state: 'ok', remaining_pct: 62.0, window: '5h', reset_ms: SOON, read_ms: AT, note: null,
+        windows: [{ id: '5h', remaining_pct: 62.0, reset_ms: SOON }, { id: 'week', remaining_pct: 80.0, reset_ms: WEEK }] },
+      { id: 'codex', state: 'ok', remaining_pct: 58.0, window: 'week', reset_ms: WEEK, read_ms: AT - 100_000, note: null,
+        windows: [{ id: '5h', remaining_pct: 78.0, reset_ms: SOON }, { id: 'week', remaining_pct: 58.0, reset_ms: WEEK }] },
+      { id: 'agy', state: 'unknown', remaining_pct: null, window: null, reset_ms: null, read_ms: null, note: 'no_data', windows: [] },
+    ],
+  })
+  const clockText = (ms: number) => {
+    const d = new Date(ms)
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  }
+  const TH_DAY = ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.']
+  const EN_DAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+  const one = (worker: QuotaView['workers'][number]): QuotaView => ({ at: AT, workers: [worker] })
+  const line = (view: QuotaView, lang: 'th' | 'en') => quotaSegs(view, lang).map(s => s.text).join('')
+  const first = (view: QuotaView, lang: 'th' | 'en') => quotaSegs(view, lang)[0]
+
+  test('the zcrew quota JSON parses into the view: the tightest window, never `windows`', () => {
+    expect(quotaOf(json)).toEqual({
+      at: AT,
+      workers: [
+        { id: 'glm', state: 'ok', remainingPct: 62, resetsAt: SOON, readAt: AT },
+        { id: 'codex', state: 'ok', remainingPct: 58, resetsAt: WEEK, readAt: AT - 100_000 },
+        { id: 'agy', state: 'unknown', note: 'no_data' },
+      ],
+    })
+    expect(quotaOf(JSON.parse(json))).toEqual(quotaOf(json)) // text or an object already parsed
+  })
+
+  test('quota json that is malformed gives no row', () => {
+    const glm = (over: Record<string, unknown>) => ({ id: 'glm', remaining_pct: null, window: null, reset_ms: null, read_ms: null, note: null, windows: [], ...over })
+    for (const bad of [
+      'not json', '', '[]', 'null', '{}',                                  // not the shape at all
+      '{"at":1}',                                                           // no workers
+      JSON.stringify({ at: AT, workers: [] }),                              // an empty list
+      JSON.stringify({ at: 'now', workers: [glm({ state: 'ok', remaining_pct: 62 })] }),
+      JSON.stringify({ workers: [glm({ state: 'ok', remaining_pct: 62 })] }), // no `at`
+      JSON.stringify({ at: AT, workers: { id: 'glm' } }),                   // not a list
+      JSON.stringify({ at: AT, workers: [glm({ state: 'paused' })] }),      // a state this mod does not know
+      JSON.stringify({ at: AT, workers: [{ state: 'ok', remaining_pct: 62 }] }), // no id
+      JSON.stringify({ at: AT, workers: [glm({ id: '', state: 'ok', remaining_pct: 62 })] }),
+      JSON.stringify({ at: AT, workers: [glm({ state: 'ok' })] }),          // ok without a percent
+      JSON.stringify({ at: AT, workers: [glm({ state: 'ok', remaining_pct: '62' })] }),
+      JSON.stringify({ at: AT, workers: [glm({ state: 'out', remaining_pct: '0' })] }), // a percent that is not a number
+      JSON.stringify({ at: AT, workers: [glm({ state: 'out', reset_ms: 'soon' })] }),
+      JSON.stringify({ at: AT, workers: [glm({ state: 'out', read_ms: 'then' })] }),
+      JSON.stringify({ at: AT, workers: [glm({ state: 'out' }), 'x'] }),    // one bad entry spoils the row
+    ]) {
+      expect(quotaOf(bad)).toBeUndefined()
+    }
+    // out and unknown may carry the number or null; neither is drawn, so neither is kept
+    const out = quotaOf(JSON.stringify({ at: AT, workers: [glm({ state: 'out', remaining_pct: 0.0, reset_ms: SOON, read_ms: AT, note: 'stale' })] }))!
+    expect(out.workers).toEqual([{ id: 'glm', state: 'out', resetsAt: SOON, readAt: AT, note: 'stale' }])
+  })
+
+  test('quota row texts per state, in both languages', () => {
+    const tail = ` (${clockText(AT)})`
+    // ok: rounded down, plain above the warning share
+    expect(line(one({ id: 'glm', state: 'ok', remainingPct: 62, readAt: AT }), 'th')).toBe(`GLM เหลือ 62%${tail}`)
+    expect(line(one({ id: 'glm', state: 'ok', remainingPct: 62, readAt: AT }), 'en')).toBe(`GLM 62% left${tail}`)
+    expect(first(one({ id: 'codex', state: 'ok', remainingPct: 62.9 }), 'en')).toEqual({ text: 'Codex 62% left' })
+    expect(line(one({ id: 'new', state: 'ok', remainingPct: 100 }), 'en')).toBe(`new 100% left${tail}`) // a worker the mod has not met: its own id
+    // low: a warning at QUOTA_LOW_PERCENT or less, never below 0 or above 100
+    expect(line(one({ id: 'glm', state: 'ok', remainingPct: 20.9 }), 'th')).toBe(`GLM เหลือ 20%${tail}`)
+    expect(line(one({ id: 'glm', state: 'ok', remainingPct: QUOTA_LOW_PERCENT }), 'th')).toBe(`GLM เหลือ 20%${tail}`)
+    expect(first(one({ id: 'glm', state: 'ok', remainingPct: 20 }), 'th').color).toBe('warning')
+    expect(first(one({ id: 'glm', state: 'ok', remainingPct: 0 }), 'en')).toEqual({ text: 'GLM 0% left', color: 'warning' })
+    expect(first(one({ id: 'glm', state: 'ok', remainingPct: 21 }), 'th').color).toBeUndefined()
+    expect(first(one({ id: 'glm', state: 'ok', remainingPct: 150 }), 'th').text).toBe('GLM เหลือ 100%')
+    // out: the error colour, when it resets, the weekday in front past a day, nothing when unknown
+    expect(line(one({ id: 'agy', state: 'out', resetsAt: SOON }), 'th')).toBe(`agy หมด รีเซ็ต ${clockText(SOON)}${tail}`)
+    expect(line(one({ id: 'agy', state: 'out', resetsAt: SOON }), 'en')).toBe(`agy out, resets ${clockText(SOON)}${tail}`)
+    expect(first(one({ id: 'agy', state: 'out', resetsAt: SOON, note: 'stale' }), 'en')).toEqual({ text: `agy out, resets ${clockText(SOON)}`, color: 'error' })
+    expect(line(one({ id: 'codex', state: 'out', resetsAt: WEEK }), 'th')).toBe(`Codex หมด รีเซ็ต ${TH_DAY[new Date(WEEK).getDay()]} ${clockText(WEEK)}${tail}`)
+    expect(line(one({ id: 'codex', state: 'out', resetsAt: WEEK }), 'en')).toBe(`Codex out, resets ${EN_DAY[new Date(WEEK).getDay()]} ${clockText(WEEK)}${tail}`)
+    expect(line(one({ id: 'agy', state: 'out', resetsAt: AT + 24 * 60 * 60_000 }), 'en')).toBe(`agy out, resets ${clockText(AT + 24 * 60 * 60_000)}${tail}`) // a day ahead to the minute: no weekday
+    expect(line(one({ id: 'agy', state: 'out' }), 'th')).toBe(`agy หมด${tail}`)
+    expect(line(one({ id: 'agy', state: 'out' }), 'en')).toBe(`agy out${tail}`)
+    // unknown: dim, and a key that is refused or missing says so
+    expect(first(one({ id: 'agy', state: 'unknown', note: 'no_data' }), 'th')).toEqual({ text: 'agy ไม่ทราบ', dim: true })
+    expect(first(one({ id: 'agy', state: 'unknown' }), 'en')).toEqual({ text: 'agy unknown', dim: true })
+    expect(line(one({ id: 'glm', state: 'unknown', note: 'key_refused' }), 'th')).toBe(`GLM key ใช้ไม่ได้${tail}`)
+    expect(line(one({ id: 'glm', state: 'unknown', note: 'key_refused' }), 'en')).toBe(`GLM key refused${tail}`)
+    expect(line(one({ id: 'glm', state: 'unknown', note: 'no_key' }), 'th')).toBe(`GLM ไม่มี key${tail}`)
+    expect(line(one({ id: 'glm', state: 'unknown', note: 'no_key' }), 'en')).toBe(`GLM no key${tail}`)
+    for (const note of ['unreachable', 'no_data', 'stale', 'something new']) {
+      expect(line(one({ id: 'glm', state: 'unknown', note }), 'en')).toBe(`GLM unknown${tail}`)
+    }
+    // old numbers: a reading more than QUOTA_OLD_MS before the command's time gets a `~`
+    expect(line(one({ id: 'glm', state: 'ok', remainingPct: 62, readAt: AT - QUOTA_OLD_MS - 1 }), 'th')).toBe(`GLM เหลือ ~62%${tail}`)
+    expect(line(one({ id: 'glm', state: 'ok', remainingPct: 62, readAt: AT - QUOTA_OLD_MS - 1 }), 'en')).toBe(`GLM ~62% left${tail}`)
+    expect(line(one({ id: 'glm', state: 'ok', remainingPct: 62, readAt: AT - QUOTA_OLD_MS }), 'en')).toBe(`GLM 62% left${tail}`) // an hour to the minute is not old
+    expect(line(one({ id: 'glm', state: 'ok', remainingPct: 62 }), 'en')).toBe(`GLM 62% left${tail}`) // never read: nothing to call old
+    expect(first(one({ id: 'glm', state: 'ok', remainingPct: 20.5, readAt: AT - 2 * QUOTA_OLD_MS }), 'en')).toEqual({ text: 'GLM ~20% left', color: 'warning' })
+  })
+
+  test('a narrow pane wraps the quota between workers instead of cutting one off', () => {
+    const view: QuotaView = { at: AT, workers: [
+      { id: 'glm', state: 'ok', remainingPct: 62 },
+      { id: 'codex', state: 'ok', remainingPct: 58 },
+      { id: 'agy', state: 'out', resetsAt: SOON },
+    ] }
+    const lines = (width: number) => quotaRows(view, 'th', width).map(row => row.map(s => s.text).join(''))
+    expect(lines(95)).toEqual([line(view, 'th')])
+    expect(lines(35)).toEqual(['GLM เหลือ 62% · Codex เหลือ 58%', `agy หมด รีเซ็ต ${clockText(SOON)} (${clockText(AT)})`])
+    const late: QuotaView = { at: AT, workers: [{ id: 'codex', state: 'out', resetsAt: WEEK }] }
+    const cut = quotaRows(late, 'en', 23).map(row => row.map(s => s.text).join(''))
+    expect(cut.every(text => widthOf(text) <= 23)).toBe(true)
+    expect(cut.join(' ')).toBe(line(late, 'en')) // no reset time lost
+    expect(lines(23)).toEqual(['GLM เหลือ 62%', 'Codex เหลือ 58%', `agy หมด รีเซ็ต ${clockText(SOON)}`, `(${clockText(AT)})`])
+  })
+
+  test('the row: workers in the command\'s order, dim read time at the end, glyphs as the mode draws them', () => {
+    const view = quotaOf(json)!
+    const th = quotaSegs(view, 'th')
+    expect(th.map(s => s.text).join('')).toBe(`GLM เหลือ 62% · Codex เหลือ 58% · agy ไม่ทราบ${` (${clockText(AT)})`}`)
+    expect(th[1]).toEqual({ text: ' · ', color: 'subtle' })
+    expect(th[th.length - 1]).toEqual({ text: ` (${clockText(AT)})`, dim: true })
+    const mixed: QuotaView = { at: AT, workers: [
+      { id: 'glm', state: 'ok', remainingPct: 62 },
+      { id: 'codex', state: 'ok', remainingPct: 58 },
+      { id: 'agy', state: 'out', resetsAt: SOON },
+    ] }
+    expect(line(mixed, 'th')).toBe(`GLM เหลือ 62% · Codex เหลือ 58% · agy หมด รีเซ็ต ${clockText(SOON)}${` (${clockText(AT)})`}`)
+    expect(line(mixed, 'en')).toBe(`GLM 62% left · Codex 58% left · agy out, resets ${clockText(SOON)}${` (${clockText(AT)})`}`)
+    const ascii = glyphSegs(quotaSegs(mixed, 'en'), 'ascii')
+    expect(ascii.map(s => s.text).join('')).toBe(`GLM 62% left . Codex 58% left . agy out, resets ${clockText(SOON)} (${clockText(AT)})`)
+    expect(ascii[4]).toMatchObject({ color: 'error' })
+    expect(glyphSegs(quotaSegs(mixed, 'th'), 'safe')).toEqual(quotaSegs(mixed, 'th')) // nothing outside WGL4 in the row
   })
 })
 
