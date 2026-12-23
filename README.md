@@ -159,6 +159,8 @@ zcrew show SESSION [--json]                            one run's activity (id or
 zcrew stats [DIR] [--all] [--days N] [--json]          time, correction turns, errors and parallelism of recent tasks
 zcrew gate [RUN|THREAD] [--self] [--accept|--reject]   mechanical review gate: scope, DO NOT, tests, VERIFY
 zcrew capacity [--days N] [--apply [--limit N]] [--json]   how many workers the plan carries at once; set the cap
+zcrew quota [--json]                                  quota each worker (GLM, Codex, agy) has left, and when it resets
+zcrew worktree list | add TASK | clean [--yes]         3 reusable worktree slots for parallel workers; clear the finished ones
 zcrew codex-hook install|uninstall [DIR]               Codex Stop hook that wakes the commander (enable/disable do it)
 zcrew cx run CONTRACT.md [--write] [--background]      send a worker contract to the Codex CLI (also --effort, --allow-dirty, --report)
 zcrew cx fix RUN CORRECTION.md [--background]          correction round on the same Codex thread (also --effort)
@@ -318,6 +320,8 @@ scripts/zcode_activity.py   read-only reader over ZCode's database (sessions + a
 scripts/activity_cli.py     zcrew runs / show / stats / watch
 scripts/gate.py             zcrew gate (reads the contract the bridge recorded at agent-start)
 scripts/capacity.py         zcrew capacity (concurrency limit from 1302 errors; the cap lives in bridge_compat)
+scripts/worker_quota.py     zcrew quota
+scripts/worktree.py         zcrew worktree
 scripts/codex_hook.py       Codex Stop hook: wakes a Codex commander when workers end
 scripts/dashboard.py        zcrew dashboard server (+ dashboard.html)
 templates/                  CLAUDE.md + AGENTS.md starters for projects

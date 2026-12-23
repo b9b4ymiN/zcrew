@@ -100,11 +100,11 @@ ZCode automatically reads `AGENTS.md` from the working directory and its parents
 
 Use parallel workers for tasks that are independent and touch disjoint files. When your plan has such tasks, start them together rather than one after another; the bridge's worker cap (`zcrew capacity`) queues any beyond it.
 
-1. For each parallel task create a worktree from the current branch: `git worktree add ../<repo>-zc-<task> -b zc/<task>`.
+1. For each parallel task take a slot: `zcrew worktree add <task>` prints the folder to use as `cwd`, on a new branch `zc/<task>` from the current commit. There are 3 slots per project (`../<repo>-zc-1` to `-3`). A slot whose last task is merged is reused with its build output, so do not create worktrees by hand with `git worktree add`: each one brings its own build folder, often many GB. When all slots are held, the command says by what: finish one of those first.
 2. Start one ZCode run per worktree (`cwd` = that worktree). Each keeps its own `threadId` for corrections.
 3. Review each worktree independently exactly as in the execution loop.
 4. After acceptance, merge each `zc/<task>` branch into the working branch one at a time and re-run VERIFY after each merge. A conflict is yours to resolve, or it goes back to that worker's thread.
-5. `agent-close` every run of that worktree first, then remove merged worktrees and branches (`git worktree remove`, `git branch -d`). On Windows the bridge's app-server can keep the folder open after close ("Permission denied"/"busy"): `git worktree prune` still unregisters it; leave the empty folder and remove it later. Never delete an unmerged branch without asking.
+5. `agent-close` every run of that worktree. Leave the slot in place: the next `add` reuses it. When the project has more worktrees than its slots or the disk fills up, run `zcrew worktree clean`, show the user the list, and add `--yes` (or `--drop-ignored`) only after they agree. It keeps every worktree with uncommitted, unmerged or running work; never work around that with `git worktree remove --force` or by deleting the folder. Branches stay: delete a merged one with `git branch -d`, never an unmerged one without asking.
 
 Sequential or overlapping work stays in one thread and one working copy.
 

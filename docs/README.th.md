@@ -237,6 +237,10 @@ zcrew show sess_83cb        # ดูรายละเอียดงานเ�
 zcrew stats                 # สรุป 7 วันล่าสุด: เวลาต่องาน, ส่งแก้กี่รอบ, ผ่านรอบแรกกี่ %, ทำพร้อมกันกี่คน
 zcrew gate                  # ตรวจรับแบบอัตโนมัติ: แก้นอก SCOPE? แตะไฟล์ DO NOT? เทสต์ถูกลบ? VERIFY ผ่านไหม
 zcrew capacity              # แพลนรับ worker พร้อมกันได้กี่ตัว (วัดจาก error 1302) และเพดานที่ใช้อยู่
+zcrew quota                 # โควต้าที่เหลือของ worker แต่ละตัว และรีเซ็ตเมื่อไร
+zcrew worktree list         # worktree ทั้งหมด ขนาด และเหตุผลที่ยังลบไม่ได้
+zcrew worktree add TASK     # ขอโฟลเดอร์ให้งาน (มี 3 ช่อง ช่องที่งาน merge แล้วจะถูกใช้ซ้ำ)
+zcrew worktree clean        # ดูว่าลบอะไรได้บ้าง ลบจริงเมื่อใส่ --yes เท่านั้น
 zcrew cx run                # ส่ง contract ให้ Codex เป็นช่าง (เช่น zcrew cx run contract.md --write --background)
 zcrew cx fix                # สั่งแก้งาน Codex รอบถัดไปใน thread เดิม (zcrew cx fix RUN fix.md)
 zcrew cx audit              # ให้ Codex ตรวจอ่านอย่างเดียว (zcrew cx audit prompt.md)
