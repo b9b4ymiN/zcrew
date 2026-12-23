@@ -12,6 +12,7 @@
     zcrew stats  [DIR] [--days N] [--limit N] [--all] [--json]
     zcrew capacity [--days N] [--json] [--apply [--limit N] [--target PCT]]
     zcrew quota   [--json]
+    zcrew worktree list [DIR] | add TASK [--base REF] | clean [NAME ...] [--yes] [--drop-ignored]
     zcrew gate   [RUN|THREAD] [--self] [--no-verify] [--no-queue] [--accept NOTE | --reject NOTE] [--override REASON] [--json]
     zcrew lint   [FILE|-] [--run RUN|THREAD] [--json]
     zcrew contract [RUN|THREAD] [--round N] [--json]
@@ -537,6 +538,27 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p = sub.add_parser("worktree", help="worktrees for parallel workers: reuse 3 slots, list them, clear the finished ones")
+    actions = p.add_subparsers(dest="action", required=True)
+    w = actions.add_parser("list", help="every extra worktree: size, branch, and why it must be kept (read-only)")
+    w.add_argument("dir", nargs="?", default=None, metavar="DIR")
+    w.add_argument("--no-size", action="store_true", help="skip measuring the folders")
+    w.add_argument("--json", action="store_true", help="machine-readable output")
+    w = actions.add_parser("add", help="a slot folder for TASK on a new branch zc/TASK; a finished slot is reused")
+    w.add_argument("task", metavar="TASK")
+    w.add_argument("--base", default=None, metavar="REF", help="start from REF (default: the current commit)")
+    w.add_argument("--dir", default=None, metavar="DIR", help="the project (default: current dir)")
+    w = actions.add_parser(
+        "clean", help="list the worktrees that can go; with --yes delete them",
+        description="Deletes only worktrees whose work is merged, with no uncommitted change, no running worker "
+                    "and no ignored file besides build output. Branches are kept. Without --yes nothing is deleted.",
+    )
+    w.add_argument("names", nargs="*", metavar="NAME", help="only these (folder name or branch); default: all that can go")
+    w.add_argument("--yes", action="store_true", help="delete them")
+    w.add_argument("--drop-ignored", action="store_true",
+                   help="also delete ignored files that are not build output (the list names them)")
+    w.add_argument("--dir", default=None, metavar="DIR", help="the project (default: current dir)")
+    w.add_argument("--json", action="store_true", help="machine-readable output")
     p = sub.add_parser("gate", help="mechanical review gate for a worker run: scope, DO NOT, tests, VERIFY")
     p.add_argument("ident", nargs="?", default=None, metavar="RUN|THREAD",
                    help="run id or thread id (prefix ok); default: newest run recorded for this folder")
@@ -657,6 +679,8 @@ def main(
         return int(_load_sibling("capacity").run(args, env=env))
     if args.command == "quota":
         return int(_load_sibling("worker_quota").run(args, env=env))
+    if args.command == "worktree":
+        return int(_load_sibling("worktree").run(args, env=env))
     if args.command == "codex-hook":
         return int(_load_sibling("codex_hook").run(args, env=env))
     if args.command == "update":
