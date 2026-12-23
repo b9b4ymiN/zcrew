@@ -34,7 +34,7 @@ UNCERTAINTY / NOT DONE
 ## Project specifics
 
 - Install: none — Python 3.11+ standard library only. Never add pip/npm packages, CDN scripts or web fonts.
-- Test: `python -m unittest discover -s tests` (baseline 740 tests OK, 5 skipped). Mod logic: `sh mod/zcrew/tests/zcrew-model-test.sh` (needs bun). Single file: `python -m unittest discover -s tests -p "test_dashboard.py"`.
+- Test: `python -m unittest discover -s tests` (baseline 830 tests OK, 1 skipped on Windows). Mod logic: `sh mod/zcrew/tests/zcrew-model-test.sh` (needs bun). Single file: `python -m unittest discover -s tests -p "test_dashboard.py"`.
 - Lint: `python -m py_compile scripts/*.py`. No typecheck/build step.
 - Run the dashboard: `python scripts/zcrew.py dashboard --no-open --port 8766` (use a spare port; 8765 may already be taken by the user's instance).
 - Code style (Python): `from __future__ import annotations`, full type hints, frozen dataclasses for records, sibling modules loaded by path via `importlib` (no package imports), comments only for non-obvious reasons. Tests use `unittest` + temp-dir fixtures (`tests/test_zcode_activity.py` `Fixture`); add tests next to the module you change.

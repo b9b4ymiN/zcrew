@@ -338,6 +338,44 @@ class CleanTests(WorktreeCase):
         self.write(gate, json.dumps(record))
         self.assertTrue(self.row("app-zc-1")["can_clean"])
 
+    def test_a_rejected_run_holds_until_a_later_one_is_accepted(self) -> None:
+        self.finished()
+        now = int(time.time() * 1000)
+        day = 24 * 60 * 60 * 1000
+        path = self.root / "app-zc-1"
+        gate = self.root / "state" / "gate"
+
+        def record(run: str, started: int, verdict: str, at: int) -> None:
+            self.write(gate / f"{run}.json", json.dumps({
+                "runIds": [run], "cwd": str(path), "startedAt": started, "rounds": 1,
+                "verdicts": [{"at": at, "round": 0, "verdict": verdict}]}))
+
+        record("run_new", now - 3 * day, "accept", now - 3 * day)
+        record("run_old", now - 8 * day, "reject", now - 1000)  # an old round, sent back just now
+        self.assert_kept(path, "run_old was sent back")
+        record("run_new", now - 500, "reject", now)
+        self.assert_kept(path, "was sent back")
+        record("run_new", now - 500, "accept", now)  # a new thread finished the task
+        self.assertTrue(self.row("app-zc-1")["can_clean"])
+
+        def change(run: str, **fields: object) -> None:
+            data = json.loads((gate / f"{run}.json").read_text(encoding="utf-8"))
+            self.write(gate / f"{run}.json", json.dumps({**data, **fields}))
+
+        # a slow gate on round 1 reports after round 2 was decided: its time is not round 2's
+        late = {"at": now + 5000, "round": 0, "verdict": "reject"}
+        change("run_old", rounds=2, verdicts=[{"at": now - 1000, "round": 1, "verdict": "reject"}, late])
+        self.assertTrue(self.row("app-zc-1")["can_clean"])
+        change("run_old", rounds=1, verdicts=[{"at": now + 1000, "round": 0, "verdict": "reject"}])
+        change("run_new", rounds=2, verdicts=[{"at": now, "round": 1, "verdict": "accept"}, late])
+        self.assert_kept(path, "run_old was sent back")
+        # an older run accepted after the newer one was sent back does not stand in for it
+        record("run_new", now - 9 * day, "accept", now + 9000)
+        self.assert_kept(path, "run_old was sent back")
+        # an accept in another folder of the worktree is another task's
+        change("run_new", rounds=1, cwd=str(path / "frontend"), verdicts=[{"at": now + 9000, "round": 0, "verdict": "accept"}])
+        self.assert_kept(path, "run_old was sent back")
+
     def test_locked_or_reassigned_while_the_list_was_shown(self) -> None:
         path = self.finished()
         self.write(path / "target" / "x.bin", "x")
