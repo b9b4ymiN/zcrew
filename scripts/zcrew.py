@@ -10,6 +10,8 @@
     zcrew runs   [DIR] [--limit N] [--all] [--json]
     zcrew show   SESSION [--json] [--last N]
     zcrew stats  [DIR] [--days N] [--limit N] [--all] [--json]
+    zcrew capacity [--days N] [--json] [--apply [--limit N] [--target PCT]]
+    zcrew quota   [--json]
     zcrew gate   [RUN|THREAD] [--self] [--no-verify] [--no-queue] [--accept NOTE | --reject NOTE] [--override REASON] [--json]
     zcrew lint   [FILE|-] [--run RUN|THREAD] [--json]
     zcrew contract [RUN|THREAD] [--round N] [--json]
@@ -524,6 +526,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", type=int, default=None, metavar="PCT",
                    help="with --apply: also set concurrencyTarget (50-100, default 80)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p = sub.add_parser(
+        "quota", help="how much quota each worker (GLM, Codex, agy) has left, and when it resets (read-only)",
+        description=(
+            "Show, per worker, the percent left in each window (5h, week), when it resets (local time), "
+            "when the number was read, and a plain reason when it cannot be read. GLM: Z.ai's quota API "
+            "(needs the plan's API key; else the last rate limit in ZCode's database). Codex: the limits "
+            "in its newest session files under $CODEX_HOME/sessions. agy: never asked (a call would spend "
+            "quota); out until the reset in its last recorded quota error. Nothing is written."
+        ),
+    )
+    p.add_argument("--json", action="store_true", help="machine-readable output")
     p = sub.add_parser("gate", help="mechanical review gate for a worker run: scope, DO NOT, tests, VERIFY")
     p.add_argument("ident", nargs="?", default=None, metavar="RUN|THREAD",
                    help="run id or thread id (prefix ok); default: newest run recorded for this folder")
@@ -642,6 +655,8 @@ def main(
         return int(_load_sibling("ag").main(args.rest, env=env))
     if args.command == "capacity":
         return int(_load_sibling("capacity").run(args, env=env))
+    if args.command == "quota":
+        return int(_load_sibling("worker_quota").run(args, env=env))
     if args.command == "codex-hook":
         return int(_load_sibling("codex_hook").run(args, env=env))
     if args.command == "update":
