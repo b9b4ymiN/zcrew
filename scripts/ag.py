@@ -396,7 +396,9 @@ def execute(args: argparse.Namespace, *, repo: Path, env: Mapping[str, str]) -> 
     record["antigravity"]["endedAt"] = int(time.time() * 1000)
     limit = quota_warning(report)
     if limit:
-        record["antigravity"].update({"status": "failed", "error": limit})
+        # "limit" outlives the next round's own error: zcrew quota counts the reset from it
+        record["antigravity"].update({"status": "failed", "error": limit,
+                                      "limit": {"at": record["antigravity"]["endedAt"], "error": limit}})
     compat.save_run_record(record_path, record)
     if limit:
         print(f"ag: {limit}", file=sys.stderr)
@@ -413,7 +415,7 @@ def quota_warning(report: Path) -> str | None:
     except OSError:
         return None
     last = next((line.strip() for line in reversed(lines) if line.strip()), "")
-    return last.lstrip("\u26a0\ufe0f ")[:300] if re.match("\u26a0.*quota reached", last, re.IGNORECASE) else None
+    return last.lstrip("\u26a0\ufe0f ")[:300] if re.match(r"\u26a0\ufe0f?\s*\w+ quota reached\..*\bResets in \d", last, re.IGNORECASE) else None
 
 
 def parser() -> argparse.ArgumentParser:

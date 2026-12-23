@@ -127,7 +127,7 @@ def from_windows(worker: str, windows: Sequence[Window], read_ms: int) -> Worker
     """ok, or out when the window with the least left is empty; that window is
     repeated at the top (it is the one that stops the worker)."""
     least = min((w for w in windows if w.remaining_pct is not None),
-                key=lambda w: w.remaining_pct, default=None)
+                key=lambda w: (w.remaining_pct, -(w.reset_ms or 0)), default=None)  # both empty: the later reset
     if least is None:
         return unknown(worker, NO_DATA)
     empty = least.remaining_pct <= 0
@@ -136,13 +136,9 @@ def from_windows(worker: str, windows: Sequence[Window], read_ms: int) -> Worker
                        windows=tuple(windows))
 
 
-def limited(worker: str, reset_ms: int, read_ms: int | None, note: str | None = None,
-            window_id: str | None = "5h") -> WorkerQuota:
-    """out until a limit's reset time; no percentage is known, so it is 0.
-    ``window_id`` None: the limit's window is not known (agy)."""
-    windows = (Window(window_id, 0.0, reset_ms),) if window_id else ()
-    return WorkerQuota(worker, OUT, remaining_pct=0.0, window=window_id, reset_ms=reset_ms,
-                       read_ms=read_ms, note=note, windows=windows)
+def limited(worker: str, reset_ms: int, read_ms: int | None, note: str | None = None) -> WorkerQuota:
+    """out until the reset a limit error named; which window it was is not known."""
+    return WorkerQuota(worker, OUT, remaining_pct=0.0, reset_ms=reset_ms, read_ms=read_ms, note=note)
 
 
 # --- GLM ------------------------------------------------------------------------------------
@@ -258,6 +254,8 @@ def codex_windows(limits: Mapping[str, Any]) -> list[Window]:
     are null (limit_id "premium") has none. A window that comes twice keeps the
     one with less left."""
     out: dict[str, Window] = {}
+    if limits.get("limit_id") not in (None, "codex"):
+        return []  # another bucket than the one Codex runs on
     for value in limits.values():
         if not isinstance(value, dict):
             continue
@@ -353,9 +351,11 @@ def agy(env: Mapping[str, str], compat: ModuleType, now_ms: int) -> WorkerQuota:
                                _ms(data.get("startedAt"))) if t is not None), default=None)
         if seen is None:
             continue
-        duration = resets_in_ms(meta.get("error"))
-        if duration is not None and (quota is None or seen >= quota[0]):
-            quota = (seen, seen + duration)
+        limit = meta.get("limit") if isinstance(meta.get("limit"), dict) else {}
+        for at, text in ((_ms(limit.get("at")), limit.get("error")), (seen, meta.get("error"))):
+            duration = resets_in_ms(text)
+            if at is not None and duration is not None and (quota is None or at > quota[0]):
+                quota = (at, at + duration)
         if meta.get("status") in FINISHED_STATUSES:
             ran_after = max(ran_after or 0, seen)
     if quota is None or (ran_after is not None and ran_after > quota[0]):
@@ -363,7 +363,7 @@ def agy(env: Mapping[str, str], compat: ModuleType, now_ms: int) -> WorkerQuota:
     seen, reset = quota
     if reset <= now_ms:
         return unknown("agy", STALE)
-    return limited("agy", reset, seen, window_id=None)
+    return limited("agy", reset, seen)
 
 
 # --- output --------------------------------------------------------------------------------
@@ -397,8 +397,8 @@ def render_line(worker: Mapping[str, Any]) -> str:
         lead = "out of quota: " if worker["state"] == OUT else ""
         line = head + lead + " · ".join(parts) + f" · {read}"
     else:
-        line = head + (f"out of quota until {_local(worker['reset_ms'])}"
-                       f" (quota error recorded {_local(worker['read_ms'])})")
+        line = head + f"out of quota until {_local(worker['reset_ms'])}"
+        line += f" (quota error recorded {_local(worker['read_ms'])})" if worker["read_ms"] else " (from a quota error)"
     if note:  # a limit is on record, but the live numbers are missing
         line += f" · live numbers unavailable: {REASONS.get(note, note)}"
     return line
@@ -408,9 +408,8 @@ def collect(env: Mapping[str, str], now_ms: int, opener: Any = None) -> dict[str
     """The report: every worker, in order, whatever the others' sources look like."""
     compat = _load("bridge_compat")
     zq = _load("zcode_quota")
-    db_path = _load("zcode_activity").default_db_path(env)
     readers = {
-        "glm": lambda: glm(env, zq, db_path, now_ms, opener),
+        "glm": lambda: glm(env, zq, _load("zcode_activity").default_db_path(env), now_ms, opener),
         "codex": lambda: codex(env, now_ms),
         "agy": lambda: agy(env, compat, now_ms),
     }

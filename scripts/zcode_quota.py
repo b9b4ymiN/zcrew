@@ -284,6 +284,7 @@ def _last_limit_reset(conn: sqlite3.Connection) -> int | None:
     try:
         rows = conn.execute(
             "SELECT error_message FROM model_usage WHERE error_type = 'rate_limited'"
+            "   AND (provider_id LIKE 'account:zai%' OR provider_id LIKE '%coding-plan%')"
             f" ORDER BY started_at DESC LIMIT {RATE_LIMIT_CANDIDATES}"
         ).fetchall()
     except sqlite3.Error:

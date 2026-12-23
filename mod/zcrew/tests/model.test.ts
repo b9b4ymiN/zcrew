@@ -1001,6 +1001,10 @@ describe('worker quota', () => {
     const lines = (width: number) => quotaRows(view, 'th', width).map(row => row.map(s => s.text).join(''))
     expect(lines(95)).toEqual([line(view, 'th')])
     expect(lines(35)).toEqual(['GLM เหลือ 62% · Codex เหลือ 58%', `agy หมด รีเซ็ต ${clockText(SOON)} (${clockText(AT)})`])
+    const late: QuotaView = { at: AT, workers: [{ id: 'codex', state: 'out', resetsAt: WEEK }] }
+    const cut = quotaRows(late, 'en', 23).map(row => row.map(s => s.text).join(''))
+    expect(cut.every(text => widthOf(text) <= 23)).toBe(true)
+    expect(cut.join(' ')).toBe(line(late, 'en')) // no reset time lost
     expect(lines(23)).toEqual(['GLM เหลือ 62%', 'Codex เหลือ 58%', `agy หมด รีเซ็ต ${clockText(SOON)}`, `(${clockText(AT)})`])
   })
 

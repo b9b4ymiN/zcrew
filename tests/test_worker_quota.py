@@ -378,9 +378,9 @@ class RefusedKeyTest(QuotaCase):
         code, out, err = self.run_quota(opener=opener, env=KEY_ENV)
         self.assertEqual(code, 0)
         glm = json.loads(out)["workers"][0]
-        self.assertEqual(glm, {"id": "glm", "state": "out", "remaining_pct": 0.0, "window": "5h",
+        self.assertEqual(glm, {"id": "glm", "state": "out", "remaining_pct": 0.0, "window": None,
                                "reset_ms": reset, "read_ms": None, "note": "key_refused",
-                               "windows": [{"id": "5h", "remaining_pct": 0.0, "reset_ms": reset}]})
+                               "windows": []})
         self.assertNotIn(SENTINEL, out + err)
         code, out, err = self.run_quota(as_json=False, opener=opener, env=KEY_ENV)
         glm_line = out.splitlines()[0]
@@ -417,7 +417,7 @@ class GlmFallbackTest(QuotaCase):
                 glm = self.worker(self.report(opener=opener, env=env), "glm")
                 self.assertEqual((glm["state"], glm["note"], glm["remaining_pct"], glm["reset_ms"],
                                   glm["window"], glm["read_ms"]),
-                                 ("out", note, 0.0, reset, "5h", None))
+                                 ("out", note, 0.0, reset, None, None))
         # the live answer wins over the record
         glm = self.worker(self.report(opener=FakeOpener(envelope_body(GLM_ENVELOPE)), env=KEY_ENV), "glm")
         self.assertEqual(glm, EXAMPLE["workers"][0])
@@ -493,6 +493,33 @@ class AgyTest(QuotaCase):
 
 
 # --- acceptance criterion 5: one broken source leaves only its worker unknown ---------------------
+
+
+class ReviewFindingsTest(QuotaCase):
+    def test_both_windows_empty_waits_for_the_later_reset(self) -> None:
+        quota = wq.from_windows("codex", [wq.Window("5h", 0.0, FIVE_RESET_MS), wq.Window("week", 0.0, WEEK_RESET_MS)], NOW)
+        self.assertEqual((quota.state, quota.window, quota.reset_ms), ("out", "week", WEEK_RESET_MS))
+
+    def test_a_bad_database_setting_stops_only_glm(self) -> None:
+        self.write_example_codex()
+        code, out, _ = self.run_quota(env={"ZCREW_ZCODE_DB": "~no_such_user_zz/db.sqlite"})
+        self.assertEqual(code, 0)
+        report = json.loads(out)
+        self.assertEqual(self.worker(report, "glm")["state"], "unknown")
+        self.assertEqual(self.worker(report, "codex")["state"], "ok")
+
+    def test_another_limit_id_is_not_codex(self) -> None:
+        window = {"used_percent": 90.0, "window_minutes": 300, "resets_at": 1}
+        self.assertEqual(wq.codex_windows({"limit_id": "other_model", "primary": window}), [])
+        self.assertEqual(len(wq.codex_windows({"limit_id": "codex", "primary": window})), 1)
+        self.assertEqual(len(wq.codex_windows({"primary": window})), 1)  # older sessions name none
+
+    def test_agy_limit_outlives_a_failed_correction(self) -> None:
+        record = agy_record(NOW - 10 * MINUTE, "timeout", ended_ms=NOW - 5 * MINUTE)
+        record["antigravity"]["limit"] = {"at": NOW - HOUR, "error": "Individual quota reached. Resets in 5h."}
+        self.home.record("agy_1", record)
+        agy = self.worker(self.report(), "agy")
+        self.assertEqual((agy["state"], agy["reset_ms"], agy["read_ms"]), ("out", NOW + 4 * HOUR, NOW - HOUR))
 
 
 class BrokenSourceTest(QuotaCase):

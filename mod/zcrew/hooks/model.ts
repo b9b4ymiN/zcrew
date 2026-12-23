@@ -1288,13 +1288,21 @@ export function quotaRows(view: QuotaView, lang: Lang, width: number): Seg[][] {
     }
     const size = (gap ? widthOf(gap.text) : 0) + widthOf(seg.text)
     if (used > 0 && used + size > width) {
-      const text = seg.text.trimStart()
-      rows.push([{ ...seg, text }])
-      used = widthOf(text)
-    } else {
-      rows[rows.length - 1].push(...(gap ? [gap] : []), seg)
-      used += size
+      rows.push([])
+      used = 0
+      gap = undefined
     }
+    let text = used > 0 ? seg.text : seg.text.trimStart()
+    while (used === 0 && widthOf(text) > width) { // one worker alone is too wide: break it at a space
+      let cut = text.lastIndexOf(' ')
+      while (cut > 0 && widthOf(text.slice(0, cut)) > width) cut = text.lastIndexOf(' ', cut - 1)
+      if (cut <= 0) break
+      rows[rows.length - 1].push({ ...seg, text: text.slice(0, cut) })
+      rows.push([])
+      text = text.slice(cut + 1)
+    }
+    rows[rows.length - 1].push(...(gap ? [gap] : []), { ...seg, text })
+    used += (gap ? widthOf(gap.text) : 0) + widthOf(text)
     gap = undefined
   }
   return rows

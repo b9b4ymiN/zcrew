@@ -480,6 +480,12 @@ class LocalEstimateTest(QuotaTestCase):
         self.assertEqual(out, {"tokens_5h": 1250, "requests_5h": 3,
                                "limited": False, "limit_reset_ms": None})
 
+    def test_another_providers_limit_is_not_the_plans(self) -> None:
+        self.add_model_usage()
+        self.mu(NOW - 600_000, status="error", error_type="rate_limited", provider="openai",
+                error_message="[1308][Usage limit reached for 5 hour. Your limit will reset at 2099-01-01 00:00:00][x]")
+        self.assertFalse(zq.local_estimate(self.db, NOW)["limited"])
+
     def test_newest_rate_limited_row_wins_and_limited_flag(self) -> None:
         self.add_model_usage()
         # An older row with a much later reset must not beat the newest row.
