@@ -24,7 +24,9 @@
 //   window first (percent, meter, T- countdown to reset, burn rate from the mod's
 //   own readings, a ⚠ "stop new work" warning when it will hit the limit before
 //   reset), then 7D and context, then the crew counts with their DoD.
-// - pane: the HUD (big 5H number, 48-segment ring, 7D, CTX) over the crew board;
+// - pane: the HUD (big 5H number, 48-segment ring, 7D, CTX) over the crew board, with the
+//   workers' quota in one row under the header (`zcrew quota --json` at session start, then every
+//   5 minutes);
 //   each run has [คำสั่ง], which opens the contract viewer pane: what was sent to
 //   the worker round by round (R1 contract, R2+ corrections) and each acceptance
 //   criterion's verdict from the last gate, read from `zcrew contract --json`.
@@ -35,10 +37,10 @@ import type { RunView, Viewer } from '../types'
 import {
   DEFAULT_CONTEXT_WINDOW, HANDS_FREE_LIMIT, SERVER, TERMINAL,
   addSample, agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, clipRow, contextCrossed, contextPercent, contextText, contractRows, crewStatusText, detailOf, dodMarks, dodText, fitPath, fitText, fiveHourOf, gateSummary, glyphModeOf, glyphSegs, glyphText, handsFreeNote, hudRows, hudStatusText, iconOf, idleRows, isStaleReview, nudgeDue, nudgeMessage,
-  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, todayOf, recordIdAtStart, recordIdOf, rule, stageColor, stageOf,
+  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, quotaOf, quotaSegs, todayOf, recordIdAtStart, recordIdOf, rule, stageColor, stageOf,
   titleOf, turnOver, verdictFor, waitsForVerdict, wakeMessage, widthOf, words,
 } from './model'
-import type { CapView, Card, GlyphMode, Lang, PaneGroupKey, Seg, TodayView, UsageSample, UsageView } from './model'
+import type { CapView, Card, GlyphMode, Lang, PaneGroupKey, QuotaView, Seg, TodayView, UsageSample, UsageView } from './model'
 
 const PANE = 'zcrew'
 const CONTRACT_PANE = 'zcrew-contract'
@@ -49,7 +51,9 @@ const GATE_TIMEOUT_MS = 600_000
 const CAP_TIMEOUT_MS = 10_000
 const TODAY_TIMEOUT_MS = 10_000
 const TODAY_EVERY_MS = 5 * 60_000 // the idle pane's totals: at most one `zcrew stats` per 5 minutes
+const QUOTA_EVERY_MS = 5 * 60_000 // the workers' quota: at most one `zcrew quota` per 5 minutes, it calls the providers
 const CX_TIMEOUT_MS = 10_000
+const QUOTA_TIMEOUT_MS = 10_000
 const SHOW_TIMEOUT_MS = 5_000
 // Column where the live card's row values (file, command, age) start.
 const LABEL_W = 8
@@ -94,6 +98,9 @@ const ctx = {
   today: undefined as TodayView | undefined, // the idle pane's totals, from `zcrew stats --days 1 --json`
   todayAt: 0,
   todayReading: false,
+  quota: undefined as QuotaView | undefined, // the workers' quota from the last good `zcrew quota --json`; undefined draws no row
+  quotaAt: 0, // the start of the last `zcrew quota`, successful or not
+  quotaReading: false,
   dismissed: new Set<string>(), // cards taken off the board by [ปิดการ์ด]: never merged back from the Codex feed
 }
 
@@ -366,6 +373,30 @@ async function readCap($: EngineInterface): Promise<void> {
   }
 }
 
+// One `zcrew quota --json` at a time, at most one per QUOTA_EVERY_MS (it reads the providers): the
+// workers' quota for the pane's row, as readCap keeps the cap. A non-zero exit (a zcrew without
+// the command), a throw or bad JSON is no data: a row that was there goes, so no old numbers
+// stay. Never throws, and nothing waits on it — not even its own end.
+async function readQuota($: EngineInterface, now: number): Promise<void> {
+  if (ctx.quotaReading || now - ctx.quotaAt < QUOTA_EVERY_MS) return
+  ctx.quotaReading = true
+  let quota: QuotaView | undefined
+  try {
+    const res = await $.process.run(await zcrewArgv($, ['quota', '--json']), { timeoutMs: QUOTA_TIMEOUT_MS })
+    quota = res.exitCode === 0 ? quotaOf(res.stdout) : undefined
+  } catch {
+    quota = undefined // zcrew missing, slow, or it threw: no data
+  }
+  ctx.quota = quota
+  ctx.quotaAt = now // counted from when the read began: a slow one does not make the next due at once
+  ctx.quotaReading = false
+  try {
+    await refreshChrome($) // the row is module state like the cap: the surfaces are told to draw again
+  } catch {
+    // the session ended while the command ran: nothing is left to draw
+  }
+}
+
 // The Codex feed is cheap but not free: every tick while it may have news (an
 // active Codex card, the first minutes of the session, or right after a feed
 // that listed runs), otherwise one poll per minute.
@@ -476,6 +507,7 @@ async function tick($: EngineInterface): Promise<void> {
     await nudge($, now)
     if ((await allRuns($)).some(isActive)) await readCap($)
     else await readToday($, now)
+    void readQuota($, now) // not awaited: a slow provider never holds the tick (and its observes) up
     await refreshChrome($)
     const list = await allRuns($)
     if (ctx.paneOpenedByUs && list.length > 0 && !bandVisible(list, now)) {
@@ -557,6 +589,7 @@ export const register: Register = (on, options) => {
     await loadBox($, e.cwd)
     await $.command.register({ name: 'zcrew', description: 'Show the ZCode worker runs zcrew is watching' })
     $.clock.every(TICK_MS, () => void tick($))
+    void readQuota($, ctx.sessionStartAt) // the workers' quota for the pane: now, then from the tick every QUOTA_EVERY_MS
     try {
       const usage = await $.session.usage()
       await noteUsage($, { context: usage.context, rateLimits: usage.rateLimits })
@@ -666,6 +699,12 @@ export const register: Register = (on, options) => {
         <Text dimColor wrap="truncate-end"> {gx(dodText(run.gate.dod))}{gx(run.gate.verdict === 'INCONCLUSIVE' ? ' · INCONCLUSIVE' : '')}</Text>
       </Box>
     ) : null
+    // the workers' quota, one row under the header: only what the last good `zcrew quota --json` said
+    const quotaRow = ctx.quota ? (
+      <Box key="quota" flexDirection="column" marginBottom={1}>
+        {segRow(clipRow(quotaSegs(ctx.quota, ctx.lang), paneW - 1), 'q')}
+      </Box>
+    ) : null
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" marginBottom={1}>
@@ -678,6 +717,7 @@ export const register: Register = (on, options) => {
             </>
           ) : null}
         </Box>
+        {quotaRow}
         {ctx.showUsage ? (
           <Box flexDirection="column" marginBottom={1}>
             <Text color="subtle" wrap="truncate-end">{gx(rule(w.hudUsage, paneW - 1))}</Text>

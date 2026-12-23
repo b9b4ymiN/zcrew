@@ -154,6 +154,7 @@ test('session.start paints usage read from the engine', async ($, on) => {
   mock.env(on, { HOME: '/home/u' })
   const statuses: (string | undefined)[] = []
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, percent: 15 }, rateLimits: [] } }) as never)
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '' } }) as never) // a zcrew without the quota command
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('command.register', () => ({ value: {} }) as never)
   on('ui.status', ($, e) => { statuses.push(e.text); return { value: undefined } as never })
@@ -188,6 +189,7 @@ test('a run silent for 30 min is flagged stalled and wakes Claude once, without 
     const argv = (e as unknown as { argv: readonly string[] }).argv
     if (argv.includes('cx')) return { value: { exitCode: 0, stdout: '{"runs":[]}', stderr: '' } } as never // no Codex work in this test
     if (argv.includes('capacity')) return { value: { exitCode: 0, stdout: CAP_JSON(false), stderr: '' } } as never
+    if (argv.includes('quota')) return { value: { exitCode: 1, stdout: '', stderr: '' } } as never // a zcrew without the quota command
     gateCalls.push(argv.join(' '))
     return { value: { exitCode: 0, stdout: '{}', stderr: '' } } as never
   })
@@ -418,6 +420,7 @@ test('a codex run appears from the feed unobserved, and its end gates and wakes 
     const argv = (e as unknown as { argv: readonly string[] }).argv
     if (argv.includes('cx')) return { value: { exitCode: 0, stdout: CX_FEED(status), stderr: '' } } as never
     if (argv.includes('capacity')) return { value: { exitCode: 0, stdout: CAP_JSON(false), stderr: '' } } as never
+    if (argv.includes('quota')) return { value: { exitCode: 1, stdout: '', stderr: '' } } as never // a zcrew without the quota command
     gateCalls.push(argv.join(' '))
     return { value: { exitCode: 0, stdout: JSON.stringify({ mechanical: 'PASS', checks: [] }), stderr: '' } } as never
   })
@@ -881,5 +884,112 @@ test('the HUD status line warns to stop new work when the 5h window will run out
   expect(last).toContain('T-00:50')
   expect(last).toContain('48%/h')
   expect(last).toContain('หยุดส่งงานใหม่')
+})
+
+// `zcrew quota --json`, as the CLI contract prints it: per worker the window with the least left on top of `windows`.
+const QUOTA_AT = 1_798_000_000_000
+const QUOTA_SOON = QUOTA_AT + 588_000
+const QUOTA_JSON = JSON.stringify({
+  at: QUOTA_AT,
+  workers: [
+    { id: 'glm', state: 'ok', remaining_pct: 62.0, window: '5h', reset_ms: QUOTA_SOON, read_ms: QUOTA_AT, note: null, windows: [] },
+    { id: 'codex', state: 'ok', remaining_pct: 58.0, window: '5h', reset_ms: QUOTA_SOON, read_ms: QUOTA_AT - 100_000, note: null, windows: [] },
+    { id: 'agy', state: 'out', remaining_pct: 0.0, window: '5h', reset_ms: QUOTA_SOON, read_ms: QUOTA_AT, note: null, windows: [] },
+  ],
+})
+const WIDE_PANE = { ...PANE, props: { ...PANE.props, bodyColumns: 96 } } as const // the whole quota row fits
+const clockText = (ms: number) => {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+const QUOTA_ROW = /เหลือ|หมด|ไม่ทราบ|% left|out, resets| unknown/
+
+test('the pane shows worker quota and reads it every five minutes', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  let quotaCalls = 0
+  on('process.run', ($, e) => {
+    const argv = (e as unknown as { argv: readonly string[] }).argv
+    if (argv.includes('quota')) {
+      quotaCalls += 1
+      return { value: { exitCode: 0, stdout: QUOTA_JSON, stderr: '' } } as never
+    }
+    return { value: { exitCode: 0, stdout: '{}', stderr: '' } } as never // the Codex feed and the idle stats have nothing
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  for (const op of ['ui.status', 'ui.toast', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: '/work' } as never)
+  await clock.advance(15_000) // the first tick: the read that session start began has answered by now
+  expect(quotaCalls).toBe(1) // read once at session start; the tick did not read again
+  const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...WIDE_PANE } as never)
+  expect(await pane.find({ type: 'Text', text: 'GLM เหลือ 62%' } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Codex เหลือ 58%' } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: `agy หมด รีเซ็ต ${clockText(QUOTA_SOON)}`, props: { color: 'error' } } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: ` (${clockText(QUOTA_AT)})`, props: { dimColor: true } } as never)).toBeDefined() // the read time, dim
+  await pane.unmount()
+  for (let i = 0; i < 18; i++) await clock.advance(15_000) // 4 min 45 s of ticks in all
+  expect(quotaCalls).toBe(1) // not every tick: the command calls the providers
+  await clock.advance(15_000) // the fifth minute
+  expect(quotaCalls).toBe(2)
+  for (let i = 0; i < 3; i++) await clock.advance(15_000)
+  expect(quotaCalls).toBe(2)
+})
+
+test('a zcrew without the quota command draws no quota row', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  on('process.run', ($, e) => {
+    const argv = (e as unknown as { argv: readonly string[] }).argv
+    if (argv.includes('quota')) return { value: { exitCode: 2, stdout: 'zcrew: unknown command: quota', stderr: '' } } as never
+    return { value: { exitCode: 0, stdout: '{}', stderr: '' } } as never
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  for (const op of ['ui.status', 'ui.toast', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  await $.session.start({ cwd: '/work' } as never)
+  await clock.advance(15_000)
+  const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...WIDE_PANE } as never)
+  expect(await pane.find({ type: 'Text', text: QUOTA_ROW } as never)).toBeUndefined()
+  // everything else is drawn as before
+  expect(await pane.find({ type: 'Text', text: 'ZCREW // HUD' } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /USAGE/ } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'ยังไม่มีข้อมูล usage' } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /LAST 24H/ } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /CREW/ } as never)).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'ยังไม่มีงานของช่าง' } as never)).toBeDefined()
+  await pane.unmount()
+})
+
+test('a failed quota read leaves no old numbers on the pane', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, { HOME: '/home/u' })
+  let answer: { exitCode: number; stdout: string } = { exitCode: 0, stdout: QUOTA_JSON }
+  on('process.run', ($, e) => {
+    const argv = (e as unknown as { argv: readonly string[] }).argv
+    if (argv.includes('quota')) return { value: { ...answer, stderr: '' } } as never
+    return { value: { exitCode: 0, stdout: '{}', stderr: '' } } as never
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: {} }) as never)
+  for (const op of ['ui.status', 'ui.toast', 'ui.open', 'ui.close', 'ui.notify'] as const) on(op, () => ({ value: undefined }) as never)
+  const showsQuota = async () => {
+    const pane = await $.ui.mount({ plugin: 'zcrew', surface: 'terminal', ...WIDE_PANE } as never)
+    const found = await pane.find({ type: 'Text', text: QUOTA_ROW } as never)
+    await pane.unmount()
+    return found !== undefined
+  }
+  await $.session.start({ cwd: '/work' } as never)
+  await clock.advance(15_000) // the first tick: the read that session start began has answered by now
+  expect(await showsQuota()).toBe(true)
+  answer = { exitCode: 1, stdout: '' } // the providers did not answer this time
+  for (let i = 0; i < 20; i++) await clock.advance(15_000) // the next read, five minutes on
+  expect(await showsQuota()).toBe(false)
+  answer = { exitCode: 0, stdout: '{"workers": [{"id": "glm", "state": "ok"}]}' } // a non-zero exit is not the only bad answer
+  for (let i = 0; i < 20; i++) await clock.advance(15_000)
+  expect(await showsQuota()).toBe(false)
+  answer = { exitCode: 0, stdout: QUOTA_JSON }
+  for (let i = 0; i < 20; i++) await clock.advance(15_000)
+  expect(await showsQuota()).toBe(true)
 })
 
