@@ -6,7 +6,7 @@ All notable changes to the Claude Commander × ZCode Executor Kit are recorded h
 
 ### Added
 
-- **`zcrew worktree`: parallel workers no longer fill the disk with worktrees.** `add TASK` gives a task one of 3 slots per project and reuses a slot whose last task is merged, build output included. `list` shows every worktree's size and why it must be kept. `clean` lists what can go and deletes only with `--yes`: never uncommitted, hidden or unmerged work, a worktree with a running worker, or ignored files that are not build output (`--drop-ignored` for those). Branches are kept. The commander policy now uses the slots.
+- **`zcrew worktree`: parallel workers no longer fill the disk with worktrees.** `add TASK` gives a task one of 3 slots per project and reuses a slot whose last task is merged, build output included. `list` shows every worktree's size and why it must be kept. `clean` lists what can go and deletes only with `--yes`: never uncommitted, hidden or unmerged work, a worktree whose run is not finished or has no verdict yet, or ignored files that are not build output (`--drop-ignored` for those). Branches are kept. The commander policy now uses the slots.
 - **`zcrew quota [--json]`: how much quota each worker has left** and when it resets, with the time it was read. GLM comes from Z.ai's quota API (a refused key is now named as such instead of "unexpected response"), Codex from its own session files, without a network call. agy cannot be asked without spending its quota: it shows as out until the reset named in the last quota error of a `zcrew ag` run, else as unknown.
 - **The mod's pane shows it** (mod 0.10.0), e.g. `GLM เหลือ 62% · Codex เหลือ 58% · agy หมด รีเซ็ต 12:15 (06:58)`, read at session start and every 5 minutes.
 

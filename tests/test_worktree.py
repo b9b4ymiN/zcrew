@@ -49,7 +49,7 @@ class WorktreeCase(unittest.TestCase):
         self.git(self.repo, "init", "-q", "-b", "main")
         for key, value in (("user.name", "t"), ("user.email", "t@example.invalid"), ("core.autocrlf", "false")):
             self.git(self.repo, "config", key, value)
-        self.write(self.repo / ".gitignore", "target/\nnode_modules\n.env\n*.db\n")
+        self.write(self.repo / ".gitignore", "target/\nnode_modules\n.env\n*.db\nbin/\nbuild/\nlocal.cfg\n")
         self.write(self.repo / "a.txt", "one\n")
         self.commit(self.repo, "first")
 
@@ -252,7 +252,124 @@ class CleanTests(WorktreeCase):
         self.assertFalse(path.exists())
 
 
+    def test_folders_that_may_hold_real_files_are_kept(self) -> None:
+        path = self.finished()
+        self.write(path / "bin" / "my-tool.sh", "written by hand\n")
+        self.assert_kept(path, "bin/")
+        (path / "bin" / "my-tool.sh").unlink()
+        (path / "bin").rmdir()
+        (path / "target" / "lib").mkdir(parents=True)
+        self.git(path / "target" / "lib", "init", "-q")
+        self.assert_kept(path, "target/")
+
+    def test_commits_only_the_worktree_remembers_are_kept(self) -> None:
+        path = self.finished()
+        self.git(path, "switch", "-q", "--detach")
+        self.write(path / "side.txt", "only here\n")
+        self.commit(path, "side")
+        self.git(path, "switch", "-q", "zc/done")
+        self.assert_kept(path, "no branch holds")
+        self.git(path, "branch", "side", "HEAD@{1}")
+        self.assertEqual(self.zc("clean", "--yes")[0], 0)
+        self.assertFalse(path.exists())
+
+    def test_an_amended_commit_does_not_block(self) -> None:
+        path = self.finished(merge=False)
+        self.git(path, "commit", "-q", "--amend", "-m", "better words")
+        self.git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "zc/done")
+        self.assertTrue(self.row("app-zc-1")["can_clean"])
+
+    def test_a_path_that_became_a_link_is_kept(self) -> None:
+        path = self.finished()
+        self.write(path / "target" / "x.bin", "x")
+        moved = self.root / "moved"
+        path.rename(moved)
+        link_folder(moved, path)
+        self.assert_kept(path, "a link")
+        self.assertTrue((moved / "target" / "x.bin").is_file())
+
+    def test_git_variables_of_the_caller_do_not_mislead(self) -> None:
+        path = self.finished()
+        self.write(path / "a.txt", "staged\n")
+        self.git(path, "add", "a.txt")
+        self.write(path / "a.txt", "one\n")  # only this worktree's own index knows
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.repo / ".git"), "GIT_INDEX_FILE": str(self.repo / ".git/index")}):
+            code, out, err = self.zc("clean", "--yes")
+        self.assertIn("1 uncommitted change", out, err)
+        self.assertTrue(path.is_dir())
+
+    def test_a_run_that_waits_for_review_keeps_its_folder(self) -> None:
+        path = self.finished()
+        now = int(time.time() * 1000)
+        record = {"runIds": ["run_1"], "cwd": str(path), "startedAt": now, "rounds": 1, "verdicts": []}
+        gate = self.root / "state" / "gate" / "run_1.json"
+        self.write(gate, json.dumps(record))
+        self.assert_kept(path, "run_1 has no verdict")
+        self.assertEqual(self.add("two").name, "app-zc-2")
+        record["verdicts"] = [{"round": 0, "verdict": "accept"}]
+        self.write(gate, json.dumps(record))
+        self.assertTrue(self.row("app-zc-1")["can_clean"])
+
+    def test_locked_or_reassigned_while_the_list_was_shown(self) -> None:
+        path = self.finished()
+        self.write(path / "target" / "x.bin", "x")
+        real = wt.survey
+
+        def survey_then(change: object) -> object:
+            def survey(*args: object, **kw: object) -> object:
+                found = real(*args, **kw)
+                change()
+                return found
+            return survey
+
+        with mock.patch.object(wt, "survey", survey_then(lambda: self.git(self.repo, "worktree", "lock", str(path)))):
+            self.assertIn("kept     app-zc-1: locked", self.zc("clean", "--yes")[1])
+        self.assertTrue((path / "target" / "x.bin").is_file())
+        self.git(self.repo, "worktree", "unlock", str(path))
+        for names in ([], ["app-zc-1"]):
+            with mock.patch.object(wt, "survey", survey_then(lambda: self.git(path, "switch", "-q", "-c", f"zc/new{len(names)}", "main"))):
+                self.assertIn("another branch", self.zc("clean", *names, "--yes")[1])
+            self.assertTrue((path / "target" / "x.bin").is_file())
+            self.git(path, "switch", "-q", "zc/done")
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to delete a file in use")
+    def test_a_file_in_use_keeps_the_whole_worktree(self) -> None:
+        path = self.finished()
+        self.write(path / "target" / "a.bin", "x")
+        self.write(path / "target" / "z.bin", "x")
+        with (path / "target" / "z.bin").open("rb"):
+            self.assertIn("in use", self.zc("clean", "--yes")[1])
+        self.assertTrue((path / "target" / "a.bin").is_file())
+        self.assertEqual(self.zc("clean", "--yes")[0], 0)
+
+    def test_submodules_are_kept(self) -> None:
+        path = self.finished(merge=False)
+        head = self.git(path, "rev-parse", "HEAD")
+        self.git(path, "update-index", "--add", "--cacheinfo", f"160000,{head},sub")
+        (path / "sub").mkdir()
+        self.git(path, "commit", "-q", "-m", "sub")
+        self.git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "zc/done")
+        self.assert_kept(path, "submodules")
+
+
 class SlotTests(WorktreeCase):
+    def test_reuse_never_overwrites_an_ignored_file(self) -> None:
+        path = self.finished("one")
+        self.write(path / "local.cfg", "my only copy\n")
+        self.write(self.repo / "local.cfg", "tracked now\n")
+        self.git(self.repo, "add", "-f", "local.cfg")
+        self.git(self.repo, "commit", "-q", "-m", "track it")
+        self.assertEqual(self.add("two").name, "app-zc-2")
+        self.assertEqual((path / "local.cfg").read_text(encoding="utf-8"), "my only copy\n")
+        self.assertEqual(self.git(path, "branch", "--show-current"), "zc/one")
+
+    def test_a_base_does_not_make_its_own_slot_free(self) -> None:
+        path = self.finished("one", merge=False)
+        code, out, _ = self.zc("add", "two", "--base", "zc/one")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(out.splitlines()[0]).name, "app-zc-2")
+        self.assertEqual(self.git(path, "branch", "--show-current"), "zc/one")
+
     def test_a_finished_slot_is_reused_with_its_build_folder(self) -> None:
         path = self.finished("one")
         self.write(path / "target" / "cache.bin", "warm")
