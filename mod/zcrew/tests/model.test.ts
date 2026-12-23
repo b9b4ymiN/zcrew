@@ -10,7 +10,7 @@ import {
 import {
   BACKGROUND_GRACE_MS, OBSERVE_ERRORS_TO_FAIL, CONTEXT_WARN_PERCENT, STALL_MS, activityOf, agoText, bandLines, bandRows, bandVisible, boxFromConfig, boxOf, capText,
   chromeText, contextCrossed, contextPercent, contextText, detailOf, failureLabel, fitPath, fitText, gateSummary, iconOf, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, meter,
-  notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, quotaOf, quotaSegs, recordIdAtStart, recordIdOf, slots, slotSquares, stageColor, stageOf, statusText, titleOf,
+  notifyText, observeError, paneSections, parseFailure, parseSnapshot, queueReason, quotaOf, quotaRows, quotaSegs, recordIdAtStart, recordIdOf, slots, slotSquares, stageColor, stageOf, statusText, titleOf,
   turnOver, usageText, verdictFor, wakeMessage,
 } from '../hooks/model'
 
@@ -990,6 +990,18 @@ describe('worker quota', () => {
     expect(line(one({ id: 'glm', state: 'ok', remainingPct: 62, readAt: AT - QUOTA_OLD_MS }), 'en')).toBe(`GLM 62% left${tail}`) // an hour to the minute is not old
     expect(line(one({ id: 'glm', state: 'ok', remainingPct: 62 }), 'en')).toBe(`GLM 62% left${tail}`) // never read: nothing to call old
     expect(first(one({ id: 'glm', state: 'ok', remainingPct: 20.5, readAt: AT - 2 * QUOTA_OLD_MS }), 'en')).toEqual({ text: 'GLM ~20% left', color: 'warning' })
+  })
+
+  test('a narrow pane wraps the quota between workers instead of cutting one off', () => {
+    const view: QuotaView = { at: AT, workers: [
+      { id: 'glm', state: 'ok', remainingPct: 62 },
+      { id: 'codex', state: 'ok', remainingPct: 58 },
+      { id: 'agy', state: 'out', resetsAt: SOON },
+    ] }
+    const lines = (width: number) => quotaRows(view, 'th', width).map(row => row.map(s => s.text).join(''))
+    expect(lines(95)).toEqual([line(view, 'th')])
+    expect(lines(35)).toEqual(['GLM เหลือ 62% · Codex เหลือ 58%', `agy หมด รีเซ็ต ${clockText(SOON)} (${clockText(AT)})`])
+    expect(lines(23)).toEqual(['GLM เหลือ 62%', 'Codex เหลือ 58%', `agy หมด รีเซ็ต ${clockText(SOON)}`, `(${clockText(AT)})`])
   })
 
   test('the row: workers in the command\'s order, dim read time at the end, glyphs as the mode draws them', () => {

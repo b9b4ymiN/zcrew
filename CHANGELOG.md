@@ -4,6 +4,11 @@ All notable changes to the Claude Commander × ZCode Executor Kit are recorded h
 
 ## Unreleased
 
+### Added
+
+- **`zcrew quota [--json]`: how much quota each worker has left** and when it resets, with the time it was read. GLM comes from Z.ai's quota API (a refused key is now named as such instead of "unexpected response"), Codex from its own session files, without a network call. agy cannot be asked without spending its quota: it shows as out until the reset named in the last quota error of a `zcrew ag` run, else as unknown.
+- **The mod's pane shows it** (mod 0.10.0), e.g. `GLM เหลือ 62% · Codex เหลือ 58% · agy หมด รีเซ็ต 12:15 (06:58)`, read at session start and every 5 minutes.
+
 ### Changed
 
 - **`zcrew gate RUN --accept` no longer runs the same VERIFY twice.** When the code, the contract and the round are the same as in the last gate (at most 24 hours ago), the decision takes its results over and says so. Changed code is checked again; a failed result is tried again unless you override or reject; a plain `zcrew gate RUN` always runs everything. Files git ignores do not count as a change; with submodules or nested checkouts nothing is reused. When files change while VERIFY runs, the gate says so and keeps nothing for reuse. It cannot tell in a repository with submodules or nested checkouts, and gives no warning there.
@@ -11,6 +16,7 @@ All notable changes to the Claude Commander × ZCode Executor Kit are recorded h
 
 ### Fixed
 
+- **`zcrew ag` reported a run as completed when agy was out of quota.** agy sends its quota warning as a normal answer and ends the turn; such a run is now failed, with the warning as its error.
 - **Cards hung at "รอ Claude ตัดสิน" after the verdict was recorded** (mod 0.9.1). Every round of a ZCode thread shares the record named after its first run, but the mod looked for a file named after the correction. A card now reads the thread's record and only its own round's verdict. A run that was only closed shows "ปิดแล้ว" and no longer counts as accepted.
 - **VERIFY commands starting with `sh` or `bash` failed on Windows** ("'sh' is not recognized"): the gate runs them through Git Bash.
 - **Four mod tests had gone stale** in 0.18.0, which CI cannot see because it runs only the model tests: `claude plugin test mod/zcrew` passes again.

@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -360,6 +361,7 @@ def execute(args: argparse.Namespace, *, repo: Path, env: Mapping[str, str]) -> 
         record["rounds"] = round_number
         record["roundStartedAt"] = now
         meta["status"] = "starting"
+        meta.pop("error", None)  # the earlier round's
 
     output_dir = compat.state_dir(env).parent / "ag"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -387,14 +389,31 @@ def execute(args: argparse.Namespace, *, repo: Path, env: Mapping[str, str]) -> 
         return 130
     except Exception as exc:
         # Always retain the gate record and partial files for recovery.
-        record["antigravity"].update({"status": "failed", "error": str(exc)[:300]})
+        record["antigravity"].update({"status": "failed", "error": str(exc)[:300],
+                                      "endedAt": int(time.time() * 1000)})
         compat.save_run_record(record_path, record)
         raise AgError(f"ACP worker failed: {exc}; partial report: {report}") from exc
     record["antigravity"]["endedAt"] = int(time.time() * 1000)
+    limit = quota_warning(report)
+    if limit:
+        record["antigravity"].update({"status": "failed", "error": limit})
     compat.save_run_record(record_path, record)
+    if limit:
+        print(f"ag: {limit}", file=sys.stderr)
     print(f"run id: {run_id}\nsession: {record['threadId']}\nstatus: {record['antigravity']['status']}\nreport: {report}")
     print(f"next: zcrew ag gate {run_id}")
     return 0 if record["antigravity"]["status"] == "completed" else 1
+
+
+def quota_warning(report: Path) -> str | None:
+    """agy's own quota warning when the report ends with it. Its ACP server does not fail
+    the turn then: it sends the warning as a message and ends normally."""
+    try:
+        lines = report.read_text(encoding="utf-8", errors="replace").split("\n")
+    except OSError:
+        return None
+    last = next((line.strip() for line in reversed(lines) if line.strip()), "")
+    return last.lstrip("\u26a0\ufe0f ")[:300] if re.match("\u26a0.*quota reached", last, re.IGNORECASE) else None
 
 
 def parser() -> argparse.ArgumentParser:

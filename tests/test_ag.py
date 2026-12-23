@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -143,6 +144,46 @@ class AgRecordTests(unittest.TestCase):
         data = self.compat._read_json(self.compat.record_files({})[0])
         self.assertEqual(data['antigravity']['status'], 'failed')
         self.assertEqual(data['threadId'], 'session-33')
+        # zcrew quota counts "Resets in 5h" from here
+        self.assertAlmostEqual(data['antigravity']['endedAt'], time.time() * 1000, delta=60_000)
+
+    def test_quota_out_is_a_failed_run_although_the_turn_ended(self):
+        # agy's ACP server answers with the warning as a message and ends the turn normally
+        said = '\n\u26a0 Individual quota reached. Please upgrade your subscription. Resets in 5h1m55s.\n'
+
+        def turn(text):
+            async def fake_turn(agy, repo, prompt, session, mode, timeout, report, events, on_session):
+                on_session('session-33')
+                report.write_text(text, encoding='utf-8')
+                return 'session-33', 'end_turn', 0
+            return fake_turn
+
+        for text, code, status in ((said, 1, 'failed'), ('Half done.\n' + said, 1, 'failed'),
+                                   ('The report says: quota reached. Resets in 5h.\nDone.\n', 0, 'completed')):
+            for old in self.compat.record_files({}):
+                old.unlink()
+            with mock.patch.object(ag, 'acp_turn', turn(text)):
+                got, _, err = capture_main(['run', 'task.md', '--agy', 'agy.exe'], repo=self.repo)
+            meta = self.compat._read_json(self.compat.record_files({})[0])['antigravity']
+            self.assertEqual((got, meta['status']), (code, status), text)
+            if status == 'failed':
+                self.assertIn('Resets in 5h1m55s', meta['error'])
+                self.assertIn('Resets in 5h1m55s', err)
+
+    def test_a_correction_that_works_drops_the_earlier_error(self):
+        async def fake_turn(agy, repo, prompt, session, mode, timeout, report, events, on_session):
+            on_session('session-33')
+            return 'session-33', 'end_turn', 0
+        self.write_record('agy_1', status='failed')
+        path = self.compat.record_files({})[0]
+        data = self.compat._read_json(path)
+        data['antigravity'].update(error='Individual quota reached. Resets in 5h.', sessionId='session-33', reports=[])
+        data.setdefault('rounds', 1)
+        self.compat.save_record(path, data)
+        with mock.patch.object(ag, 'acp_turn', fake_turn):
+            code, _, err = capture_main(['fix', 'agy_1', 'task.md', '--agy', 'agy.exe'], repo=self.repo)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('error', self.compat._read_json(path)['antigravity'])
 
     def test_gate_refuses_accept_on_non_completed_run(self):
         self.write_record('agy_1', status='blocked')

@@ -1276,6 +1276,30 @@ export function quotaSegs(view: QuotaView, lang: Lang): Seg[] {
   return row
 }
 
+/** quotaSegs in rows of at most `width`: a narrow pane starts a new row between two workers rather than cut one off. */
+export function quotaRows(view: QuotaView, lang: Lang, width: number): Seg[][] {
+  const rows: Seg[][] = [[]]
+  let used = 0
+  let gap: Seg | undefined
+  for (const seg of quotaSegs(view, lang)) {
+    if (seg.text === ' · ') {
+      gap = seg
+      continue
+    }
+    const size = (gap ? widthOf(gap.text) : 0) + widthOf(seg.text)
+    if (used > 0 && used + size > width) {
+      const text = seg.text.trimStart()
+      rows.push([{ ...seg, text }])
+      used = widthOf(text)
+    } else {
+      rows[rows.length - 1].push(...(gap ? [gap] : []), seg)
+      used += size
+    }
+    gap = undefined
+  }
+  return rows
+}
+
 // --- runs that wait for the commander's verdict -------------------------------------------------
 // A finished run leaves the board only when Claude records `zcrew gate RUN --accept/--reject` or calls
 // agent-close. The first wake can be missed (Claude busy, or it reviewed without recording), so the

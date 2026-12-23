@@ -37,7 +37,7 @@ import type { RunView, Viewer } from '../types'
 import {
   DEFAULT_CONTEXT_WINDOW, HANDS_FREE_LIMIT, SERVER, TERMINAL,
   addSample, agoText, bandRows, bandVisible, bar, boxFromConfig, boxOf, capSegs, clipRow, contextCrossed, contextPercent, contextText, contractRows, crewStatusText, detailOf, dodMarks, dodText, fitPath, fitText, fiveHourOf, gateSummary, glyphModeOf, glyphSegs, glyphText, handsFreeNote, hudRows, hudStatusText, iconOf, idleRows, isStaleReview, nudgeDue, nudgeMessage,
-  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, quotaOf, quotaSegs, todayOf, recordIdAtStart, recordIdOf, rule, stageColor, stageOf,
+  isActive, isStalled, levelOf, liveJobs, liveOf, liveTotals, mergeCodex, minutes, notifyText, observeError, paneSections, parseContractView, parseFailure, parseSnapshot, pickRound, queueReason, quotaOf, quotaRows, todayOf, recordIdAtStart, recordIdOf, rule, stageColor, stageOf,
   titleOf, turnOver, verdictFor, waitsForVerdict, wakeMessage, widthOf, words,
 } from './model'
 import type { CapView, Card, GlyphMode, Lang, PaneGroupKey, QuotaView, Seg, TodayView, UsageSample, UsageView } from './model'
@@ -702,7 +702,7 @@ export const register: Register = (on, options) => {
     // the workers' quota, one row under the header: only what the last good `zcrew quota --json` said
     const quotaRow = ctx.quota ? (
       <Box key="quota" flexDirection="column" marginBottom={1}>
-        {segRow(clipRow(quotaSegs(ctx.quota, ctx.lang), paneW - 1), 'q')}
+        {quotaRows(ctx.quota, ctx.lang, paneW - 1).map((segs, i) => segRow(clipRow(segs, paneW - 1), `q${i}`))}
       </Box>
     ) : null
     return (
