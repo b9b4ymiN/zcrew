@@ -399,6 +399,8 @@ def execute(args: argparse.Namespace, *, repo: Path, env: Mapping[str, str]) -> 
         # "limit" outlives the next round's own error: zcrew quota counts the reset from it
         record["antigravity"].update({"status": "failed", "error": limit,
                                       "limit": {"at": record["antigravity"]["endedAt"], "error": limit}})
+    elif record["antigravity"]["status"] == "completed":
+        record["antigravity"].pop("limit", None)  # it answered: the limit is over
     compat.save_run_record(record_path, record)
     if limit:
         print(f"ag: {limit}", file=sys.stderr)

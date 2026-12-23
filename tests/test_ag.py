@@ -179,13 +179,14 @@ class AgRecordTests(unittest.TestCase):
         self.write_record('agy_1', status='failed')
         path = self.compat.record_files({})[0]
         data = self.compat._read_json(path)
-        data['antigravity'].update(error='Individual quota reached. Resets in 5h.', sessionId='session-33', reports=[])
+        data['antigravity'].update(error='Individual quota reached. Resets in 5h.', limit={'at': 5, 'error': 'x'}, sessionId='session-33', reports=[])
         data.setdefault('rounds', 1)
         self.compat.save_record(path, data)
         with mock.patch.object(ag, 'acp_turn', fake_turn):
             code, _, err = capture_main(['fix', 'agy_1', 'task.md', '--agy', 'agy.exe'], repo=self.repo)
         self.assertEqual(code, 0, err)
-        self.assertNotIn('error', self.compat._read_json(path)['antigravity'])
+        meta = self.compat._read_json(path)['antigravity']
+        self.assertFalse({'error', 'limit'} & set(meta), meta)
 
     def test_a_correction_that_fails_keeps_the_known_limit(self):
         async def fake_turn(agy, repo, prompt, session, mode, timeout, report, events, on_session):
